@@ -96,7 +96,7 @@ struct App {
     backup_warning: Option<String>,
     saved_file: Option<PathBuf>,
     logs: VecDeque<String>,
-    log_writer: Sender<String>,
+    log_writer: Option<(Sender<String>, std::thread::JoinHandle<()>)>,
     startup: bool,
     error: Option<String>,
     status: String,
@@ -114,6 +114,18 @@ struct App {
     rx: Receiver<Event>,
     root: PathBuf,
 }
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Disconnect the only sender first. The writer drains queued lines
+        // and closes its file before the window's state directory can go away.
+        if let Some((sender, worker)) = self.log_writer.take() {
+            drop(sender);
+            let _ = worker.join();
+        }
+    }
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
@@ -167,7 +179,6 @@ impl App {
     }
     fn blank(root: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
-        let log_writer = Self::activity_writer(root.join("logs"));
         Self {
             tab: Tab::Overview,
             snapshot: None,
@@ -197,7 +208,7 @@ impl App {
             backup_warning: None,
             saved_file: None,
             logs: VecDeque::new(),
-            log_writer,
+            log_writer: None,
             startup: true,
             error: None,
             status: "Finding BlueStacks…".into(),
@@ -276,10 +287,10 @@ impl App {
             ctx.request_repaint();
         });
     }
-    fn activity_writer(dir: PathBuf) -> Sender<String> {
+    fn activity_writer(dir: PathBuf) -> (Sender<String>, std::thread::JoinHandle<()>) {
         use std::io::Write;
         let (tx, rx) = mpsc::channel::<String>();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let mut output: Option<(String, std::fs::File)> = None;
             for line in rx {
                 let date = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -299,11 +310,14 @@ impl App {
                 }
             }
         });
-        tx
+        (tx, worker)
     }
     fn log(&mut self, text: String) {
         let text = format!("{}  {text}", chrono::Local::now().format("%H:%M:%S"));
-        let _ = self.log_writer.send(text.clone());
+        let (sender, _) = self
+            .log_writer
+            .get_or_insert_with(|| Self::activity_writer(self.root.join("logs")));
+        let _ = sender.send(text.clone());
         if self.logs.len() >= 500 {
             self.logs.pop_front();
         }

@@ -67,6 +67,31 @@ fn desktop_review_apply_rescan_and_restore_use_the_same_selection() {
 }
 
 #[test]
+fn closing_the_window_flushes_all_activity_before_returning() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut app = App::blank(dir.path().into());
+        for i in 0..512 {
+            app.log(format!("message {i}"));
+        }
+        assert_eq!(app.logs.len(), 500);
+    }
+    let mut files = std::fs::read_dir(dir.path().join("logs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    files.sort();
+    let mut lines = String::new();
+    for file in files {
+        lines.push_str(&std::fs::read_to_string(file).unwrap());
+    }
+    assert_eq!(lines.lines().count(), 512);
+    for (index, line) in lines.lines().enumerate() {
+        assert!(line.ends_with(&format!("  message {index}")));
+    }
+}
+
+#[test]
 fn unavailable_guest_and_cancelled_queues_have_no_apply_path() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::blank(dir.path().into());

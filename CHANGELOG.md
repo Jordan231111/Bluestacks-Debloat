@@ -6,6 +6,7 @@
 - Add a manual pause and restore for the verified BlueStacks helper task. A helper-only operation keeps running players open.
 - Skip unnecessary Android settings reads during package listing. Read animation scales together and preserve disabled or faster settings. Limit instance argument checks to players from the selected installation.
 - Improve cloud directory checks, reduce redundant hashing, reject invalid disk ranges and return a failing exit status for a failed backup audit.
+- Recognize running players launched through short Windows paths. Finish writing queued activity when the window closes so the final entries survive shutdown.
 - Read the two disk attachment layouts present after an App Player upgrade, including a 1.14 master with 1.19 clones. Reject conflicting controller lists.
 - Add an automated coverage report, CLI integration tests, isolated Android fixtures and disk recovery tests. Validate on BlueStacks 5.22.297.1001 with fresh Android 7 and 13 instances.
 

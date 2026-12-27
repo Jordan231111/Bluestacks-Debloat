@@ -20,14 +20,16 @@ The [coverage script](../tools/coverage.ps1) measured only mapped production lin
 
 | Area | Baseline | 1.1.5 |
 |---|---:|---:|
-| All production code | 50.9% (4,386 / 8,622) | 68.0% (6,193 / 9,103) |
+| All production code | 50.9% (4,386 / 8,622) | 68.0% (6,200 / 9,111) |
 | Android bridge | 9.8% | 70.8% |
 | Android queues | 47.7% | 88.8% |
 | Cloud cleanup | 14.2% | 88.9% |
 | CLI entry point | 0.0% | 71.9% |
 | Virtual disks | 14.0% | 49.9% |
 
-The 146 automated tests include isolated CLI and Android fixtures, exact instance ownership, recovery after a changed guest identity, 128 host option combinations, malformed partition tables and preservation of neighboring disk bytes. All five CLI tests also passed with a Windows 8.3 alias for the temporary directory. Rooted network controls and live disk attachment remain less covered than the ordinary cleanup paths.
+The 147 automated tests include isolated CLI and Android fixtures, exact instance ownership, recovery after a changed guest identity, 128 host option combinations, malformed partition tables and preservation of neighboring disk bytes. All five CLI tests also passed with a Windows 8.3 alias for the temporary directory. Rooted network controls and live disk attachment remain less covered than the ordinary cleanup paths.
+
+Closing the window previously left a background writer running. The regression test confirmed that all 512 queued lines reach disk in order even though the UI holds only the latest 500. Running that test alongside queue cancellation 30 times left the temporary directory empty.
 
 ## 1.1.4 rooting alignment — 2026-12-26
 
