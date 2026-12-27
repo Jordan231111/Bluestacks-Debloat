@@ -95,6 +95,7 @@ fn resource(target: &Target) -> String {
             format!("file:{}", path(file))
         }
         Target::Directory { path: dir, .. } => format!("directory:{}", path(dir)),
+        Target::ScheduledHelper { .. } => "task:bluestackshelper_nxt".into(),
         _ => serde_json::to_string(target)
             .unwrap()
             .to_ascii_lowercase()
@@ -112,14 +113,24 @@ fn prepare(
     unchanged: &mut usize,
     log: &mut impl FnMut(String),
 ) -> Result<Option<Operation>> {
-    if let Target::Directory {
-        path, fingerprint, ..
+    let current = if let Target::Directory {
+        path,
+        stash,
+        fingerprint,
     } = &mut operation.target
         && fingerprint.is_empty()
     {
+        // Cloud snapshots are deferred until shutdown. Hash this first read
+        // once. The check just before rename and verification after it remain.
+        ensure!(
+            path.is_dir() && !stash.try_exists()?,
+            "Cloud directory is missing or the recovery path already exists"
+        );
         *fingerprint = tree_hash(path)?;
-    }
-    let current = backend.read(&operation.target)?;
+        Value::Present(true)
+    } else {
+        backend.read(&operation.target)?
+    };
     if let Target::Config { edits, .. } = &mut operation.target {
         let Value::Bytes(bytes) = &current else {
             bail!("Configuration disappeared")
@@ -195,6 +206,54 @@ fn prepare(
 pub fn apply(plan: Plan, root: &Path, mut log: impl FnMut(String)) -> Result<ApplyReport> {
     let guard = platform::lock(root)?;
     let backend = Backend::new(plan.guest.as_ref())?;
+    apply_single(plan, root, guard, backend, &mut log)
+}
+
+/// The CLI has just read this guest in the same invocation. Keep its private
+/// connection, but confirm the guest again after acquiring the write lock.
+pub fn apply_guest(
+    plan: Plan,
+    root: &Path,
+    client: Client,
+    mut log: impl FnMut(String),
+) -> Result<ApplyReport> {
+    let guard = platform::lock(root)?;
+    let guest = plan
+        .guest
+        .as_ref()
+        .context("Android review has no instance")?;
+    ensure!(
+        guest.instance == client.guest.instance
+            && guest.identity == client.guest.identity
+            && platform::same_path(
+                &guest.installation.install_dir,
+                &client.guest.installation.install_dir
+            )
+            && platform::same_path(
+                &guest.installation.data_dir,
+                &client.guest.installation.data_dir
+            ),
+        "Review and connection belong to different Android instances"
+    );
+    client.verify_identity()?;
+    apply_single(
+        plan,
+        root,
+        guard,
+        Backend {
+            guest: Some(client),
+        },
+        &mut log,
+    )
+}
+
+fn apply_single(
+    plan: Plan,
+    root: &Path,
+    guard: fs::File,
+    backend: Backend,
+    mut log: impl FnMut(String),
+) -> Result<ApplyReport> {
     let outcome = apply_locked(plan, root, &guard, None, &backend, &mut log)?;
     if !outcome.needs_recovery
         && let Some(dir) = &outcome.backup
@@ -216,14 +275,17 @@ pub(crate) fn apply_locked(
     let ranges = groups(&plan)?;
     let mut resources = std::collections::BTreeSet::new();
     for operation in &plan.operations {
+        validate_target(&operation.target, plan.guest.is_some())?;
         ensure!(
             resources.insert(resource(&operation.target)),
             "Duplicate operation resource: {}",
             operation.label
         );
     }
-    let shutdown = if plan.guest.is_none() && !plan.operations.is_empty() {
+    if plan.guest.is_none() && !plan.operations.is_empty() {
         platform::require_admin()?;
+    }
+    let shutdown = if plan.requires_shutdown() {
         let paths = plan
             .operations
             .iter()

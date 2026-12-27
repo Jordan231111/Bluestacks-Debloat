@@ -8,7 +8,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
-use sysinfo::{ProcessesToUpdate, System};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use winreg::{RegKey, enums::*};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,6 +64,8 @@ pub struct Snapshot {
     pub admin: bool,
     #[serde(default)]
     pub adb_enabled: bool,
+    #[serde(default)]
+    pub shared_settings: Vec<crate::rules::RuleStatus>,
 }
 
 pub fn valid_instance(name: &str) -> bool {
@@ -228,15 +230,39 @@ pub fn log_tail(install: &Installation) -> Result<String> {
 }
 pub fn processes(install: &Installation) -> Result<Vec<Process>> {
     let mut sys = System::new()?;
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-    Ok(processes_in(install, &sys, None))
+    Ok(processes_in(install, &mut sys, None))
 }
 
 pub(crate) fn processes_in(
     install: &Installation,
-    sys: &System,
+    sys: &mut System,
     known: Option<&[Instance]>,
 ) -> Vec<Process> {
+    // The default refresh doesn't collect command lines. First obtain only
+    // the executable and memory data we use, then request arguments solely
+    // for live players in this installation. Protected players use logs.
+    let fields = ProcessRefreshKind::nothing()
+        .with_memory()
+        .with_exe(UpdateKind::OnlyIfNotSet);
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, fields);
+    let players = sys
+        .processes()
+        .iter()
+        .filter(|(_, p)| {
+            p.name().eq_ignore_ascii_case("HD-Player.exe")
+                && p.exe()
+                    .and_then(Path::parent)
+                    .is_some_and(|path| platform::same_path(path, &install.install_dir))
+        })
+        .map(|(pid, _)| *pid)
+        .collect::<Vec<_>>();
+    if !players.is_empty() {
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&players),
+            true,
+            fields.with_cmd(UpdateKind::OnlyIfNotSet),
+        );
+    }
     let mut out = Vec::new();
     let mut unresolved = BTreeMap::new();
     for (pid, p) in sys.processes() {
@@ -348,8 +374,7 @@ pub fn snapshot(installation: Installation) -> Result<Snapshot> {
     let conf = Config::read(&installation.conf())?;
     let instances = instances(&installation, &conf);
     let mut sys = System::new()?;
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-    let processes = processes_in(&installation, &sys, Some(&instances));
+    let processes = processes_in(&installation, &mut sys, Some(&instances));
     sys.refresh_memory();
     Ok(Snapshot {
         installation,
@@ -361,6 +386,7 @@ pub fn snapshot(installation: Installation) -> Result<Snapshot> {
         ram_mb: sys.total_memory() / 1024 / 1024,
         admin: platform::is_admin(),
         adb_enabled: conf.get("bst.enable_adb_access") == Some("1"),
+        shared_settings: crate::rules::status(&conf),
     })
 }
 pub fn require_stopped(install: &Installation) -> Result<()> {

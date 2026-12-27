@@ -1,4 +1,4 @@
-//! Explicit, reviewable rules, observed on 5.22.265.1013. Unknown settings are
+//! Explicit, reviewable rules, checked through 5.22.297.1001. Unknown settings are
 //! never guessed or created. Android packages use a separate exact allowlist.
 pub const ADS: &[&str] = &[
     "bst.enable_programmatic_ads",
@@ -23,10 +23,12 @@ pub const STATS: &[&str] = &[
     "bst.feature.usage_stats",
 ];
 pub const DOWNLOADS: &[&str] = &["bst.enable_smart_downloads", "bst.feature.smart_downloads"];
+pub const STORE_STARTUP: &[&str] = &["bst.launch_store_on_boot"];
+pub const DISCORD: &[&str] = &["bst.enable_discord_integration"];
+pub const DESKTOP_SHORTCUTS: &[&str] = &["bst.create_desktop_shortcuts"];
 pub const CLOUD: &[&str] = &[
     "bst.feature.bluestacksX",
     "bst.enable_bsx_app_shortcuts",
-    "bst.launch_store_on_boot",
     "bst.feature.show_cloud_instance",
     "bst.feature.nowgg_cloud_upload_enabled",
     "bst.feature.auto_upload_nowgg_recording",
@@ -46,3 +48,67 @@ pub const CLOUD: &[&str] = &[
     "bst.feature.creator_studio",
     "bst.feature.live_stream",
 ];
+
+/// A snapshot of the shared switches we can actually read. Desktop options
+/// select pending actions, so their checkboxes cannot double as status.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RuleStatus {
+    pub group: String,
+    pub enabled: Vec<String>,
+    pub disabled: usize,
+    pub unrecognized: Vec<String>,
+}
+
+pub fn status(config: &crate::config::Config) -> Vec<RuleStatus> {
+    [
+        ("Store on startup", STORE_STARTUP),
+        ("Ads and banners", ADS),
+        ("Usage reporting", STATS),
+        ("Smart Downloads", DOWNLOADS),
+        ("Cloud and rewards", CLOUD),
+        ("Discord activity", DISCORD),
+        ("New desktop shortcuts", DESKTOP_SHORTCUTS),
+    ]
+    .into_iter()
+    .map(|(group, keys)| {
+        let mut status = RuleStatus {
+            group: group.into(),
+            enabled: vec![],
+            disabled: 0,
+            unrecognized: vec![],
+        };
+        for &key in keys {
+            match config.get(key) {
+                Some("true" | "1") => status.enabled.push(key.into()),
+                Some("false" | "0") => status.disabled += 1,
+                Some(_) => status.unrecognized.push(key.into()),
+                None => {}
+            }
+        }
+        status
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mixed_remote_flags_are_distinct_from_disabled_user_preferences() {
+        let config=crate::config::Config::parse("bst.enable_smart_downloads=0\nbst.feature.smart_downloads=true\nbst.launch_store_on_boot=unknown\nbst.feature.show_guest_signin=1\n".into()).unwrap();
+        let report = status(&config);
+        let downloads = report
+            .iter()
+            .find(|r| r.group == "Smart Downloads")
+            .unwrap();
+        assert_eq!(downloads.enabled, ["bst.feature.smart_downloads"]);
+        assert_eq!(downloads.disabled, 1);
+        assert_eq!(report[0].unrecognized, ["bst.launch_store_on_boot"]);
+        assert!(
+            report
+                .iter()
+                .all(|row| !row.enabled.iter().any(|k| k.ends_with("guest_signin")))
+        );
+        assert_eq!(report.iter().map(|r| r.enabled.len()).sum::<usize>(), 1);
+    }
+}

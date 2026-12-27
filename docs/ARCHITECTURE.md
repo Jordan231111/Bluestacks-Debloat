@@ -6,6 +6,8 @@ The application is Rust 2024 with a native egui/eframe desktop window and an opt
 
 Slow discovery, hashing, ADB and changes run on a worker thread. The UI streams progress, disables competing operations and prevents ordinary window close while work is in progress. Operation locks prevent competing mutations in the same app state directory.
 
+The optional scheduled helper control uses the Windows system copy of `schtasks.exe` and the single task `\BlueStacksHelper_nxt`. It checks the task command, executable location and arguments. The journal records the task state and a fingerprint of its definition, excluding the enable switch. Apply and restore recheck the definition and verify the resulting state. No custom task is created or removed.
+
 ## Operation model
 
 `discovery` → `engine` → reviewable `Plan` → `transaction` journal → mutation → read-back verification.

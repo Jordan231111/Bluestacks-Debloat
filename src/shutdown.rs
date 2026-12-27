@@ -74,8 +74,7 @@ fn roots(install: &Installation, cloud_paths: &[PathBuf]) -> Vec<PathBuf> {
 
 fn processes(install: &Installation, roots: &[PathBuf]) -> Result<Vec<Process>> {
     let mut system = System::new()?;
-    system.refresh_processes(ProcessesToUpdate::All, true);
-    let mut found = discovery::processes_in(install, &system, None)
+    let mut found = discovery::processes_in(install, &mut system, None)
         .into_iter()
         .map(|p| (p.pid, p))
         .collect::<BTreeMap<_, _>>();
@@ -275,8 +274,7 @@ pub(crate) fn stop_for_root(
 ) -> Result<()> {
     platform::require_admin()?;
     let mut system = System::new()?;
-    system.refresh_processes(ProcessesToUpdate::All, true);
-    let known = discovery::processes_in(install, &system, None);
+    let known = discovery::processes_in(install, &mut system, None);
     let mut targets = Vec::new();
     let service = install.install_dir.join("BstkSVC.exe");
     for (pid, process) in system.processes() {

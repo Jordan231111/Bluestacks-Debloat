@@ -1,5 +1,106 @@
 use super::*;
 
+fn finish_job(app: &mut App) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while app.busy {
+        app.receive();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Timed out waiting for {}",
+            app.status
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app.error.is_none(), "{:?}", app.error);
+}
+
+#[test]
+fn desktop_review_apply_rescan_and_restore_use_the_same_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("Engine/Pie64");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("Pie64.bstk"), []).unwrap();
+    for marker in ["HD-Player.exe", "HD-Adb.exe"] {
+        std::fs::write(dir.path().join(marker), []).unwrap();
+    }
+    let file = dir.path().join("bluestacks.conf");
+    let source = "bst.launch_store_on_boot=1\nbst.feature.smart_downloads=0\nbst.instance.Pie64.display_name=Example\n";
+    std::fs::write(&file, source).unwrap();
+    let mut app = App::blank(dir.path().join("state"));
+    app.install_path = dir.path().to_string_lossy().into_owned();
+    app.conf_path = data.to_string_lossy().into_owned();
+    let ctx = egui::Context::default();
+    app.scan(&ctx);
+    finish_job(&mut app);
+    assert_eq!(app.instances, BTreeSet::from(["Pie64".into()]));
+    app.choose_tab(Tab::Host, &ctx);
+    app.run_review_action(action_bar::ReviewAction::Review, &ctx);
+    finish_job(&mut app);
+    assert_eq!(App::change_count(app.plan.as_ref().unwrap()), 1);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+    if !platform::is_admin() {
+        return;
+    }
+    app.run_review_action(action_bar::ReviewAction::Apply, &ctx);
+    finish_job(&mut app);
+    assert_eq!(app.applied.as_ref().unwrap().report.applied, 1);
+    assert!(app.plan.is_none());
+    assert_eq!(
+        app.snapshot.as_ref().unwrap().shared_settings[0].disabled,
+        1
+    );
+    app.run_review_action(action_bar::ReviewAction::Review, &ctx);
+    finish_job(&mut app);
+    assert!(app.plan.as_ref().unwrap().operations.is_empty());
+    app.choose_tab(Tab::Backups, &ctx);
+    finish_job(&mut app);
+    assert_eq!(app.backups.len(), 1);
+    transaction::restore(&app.backups[0].path, &app.root, |_| {}).unwrap();
+    assert_eq!(std::fs::read_to_string(file).unwrap(), source);
+    app.scan(&ctx);
+    finish_job(&mut app);
+    assert_eq!(app.backups[0].status, "restored");
+    assert_eq!(
+        app.snapshot.as_ref().unwrap().shared_settings[0].enabled,
+        ["bst.launch_store_on_boot"]
+    );
+}
+
+#[test]
+fn unavailable_guest_and_cancelled_queues_have_no_apply_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::blank(dir.path().into());
+    app.snapshot = Some(runtime_snapshot(dir.path()));
+    app.tab = Tab::Android;
+    app.instances.insert("Pie64".into());
+    let unavailable = batch::InstanceScan {
+        instance: "Pie64".into(),
+        guest: None,
+        packages: vec![],
+        snapshot: None,
+        error: Some("offline".into()),
+    };
+    app.tx
+        .send(Event::Finished(Box::new(Ok(Reply::Packages(vec![
+            unavailable,
+        ])))))
+        .unwrap();
+    app.receive();
+    assert!(app.review_blocker().unwrap().contains("scan errors"));
+    let ctx = egui::Context::default();
+    app.run_review_action(action_bar::ReviewAction::Review, &ctx);
+    assert!(!app.busy && app.batch_plan.is_none());
+    app.queue_control = Some(batch::Control::default());
+    app.busy = true;
+    app.tx
+        .send(Event::Finished(Box::new(Err("Cancelled".into()))))
+        .unwrap();
+    app.receive();
+    assert!(!app.busy && app.queue_control.is_none());
+    assert_eq!(app.error.as_deref(), Some("Cancelled"));
+    assert!(!dir.path().join("backups").exists());
+}
+
 #[test]
 fn saved_text_zoom_does_not_push_the_action_bar_below_the_screen() {
     for monitor in [egui::vec2(1366.0, 768.0), egui::vec2(1920.0, 1080.0)] {
@@ -138,6 +239,7 @@ fn runtime_snapshot(root: &std::path::Path) -> Snapshot {
         ram_mb: 32768,
         admin: true,
         adb_enabled: true,
+        shared_settings: vec![],
     }
 }
 
@@ -220,6 +322,9 @@ fn all_tabs_survive_repeated_layouts_at_supported_sizes_and_text_scales() {
         ram_mb: 32768,
         admin: true,
         adb_enabled: true,
+        shared_settings: bluestacks_debloat::rules::status(&bluestacks_debloat::config::Config::parse(
+            "bst.launch_store_on_boot=1\nbst.enable_programmatic_ads=0\nbst.feature.smart_downloads=unknown\n".into()
+        ).unwrap()),
     });
     app.root_info = Some(rooting::RootInfo {
         installation: install,
@@ -238,6 +343,35 @@ fn all_tabs_survive_repeated_layouts_at_supported_sizes_and_text_scales() {
         reason: "Optional Android Easter egg".into(),
         recommended: false,
     }];
+    app.backups = ["applied", "restored", "Needs inspection"]
+        .map(|status| backup_cleanup::Record {
+            path: root.path().join(status),
+            title: format!("Android recovery {status}"),
+            created: "2026-12-26T13:14:15Z".into(),
+            status: status.into(),
+            kind: backup_cleanup::Kind::Debloat,
+            batch_id: Some("batch".into()),
+            android_instance: Some("Pie64".into()),
+            can_delete: status != "Needs inspection",
+            verified: status == "applied",
+            problem: (status == "Needs inspection").then(|| "Failed integrity check".into()),
+        })
+        .into();
+    app.report = Some(network::Report {
+        sampled_at: "2026-12-26T13:14:15Z".into(),
+        connections: (0..100)
+            .map(|i| network::Connection {
+                pid: 100 + i,
+                local_ip: "127.0.0.1".into(),
+                local_port: 6000,
+                remote_ip: "2001:db8::1".into(),
+                remote_port: 443,
+                state: 5,
+            })
+            .collect(),
+        log_domains: vec!["example.test".into()],
+        explanation: "Local test snapshot".into(),
+    });
     let context = egui::Context::default();
     context.set_theme(egui::Theme::Dark);
     let mut frames = 0;
@@ -252,6 +386,8 @@ fn all_tabs_survive_repeated_layouts_at_supported_sizes_and_text_scales() {
             for &(tab, _) in responsive::TABS {
                 app.tab = tab;
                 for state in 0..3 {
+                    app.restore_backup = (state == 0).then(|| root.path().join("applied"));
+                    app.delete_backup = (state == 1).then(|| root.path().join("restored"));
                     app.busy = state == 2;
                     app.error = (state == 1).then(|| "A deliberately long diagnostic error to check wrapping and recovery controls at every supported window size".into());
                     for _ in 0..2 {

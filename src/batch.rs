@@ -235,6 +235,26 @@ pub fn scan(
     names: &[String],
     start_offline: bool,
     control: &Control,
+    log: impl FnMut(String),
+) -> Result<Vec<InstanceScan>> {
+    scan_instances(install, names, start_offline, true, control, log)
+}
+
+/// CLI package enumeration never needs a settings snapshot or a second review.
+pub fn packages(
+    install: &Installation,
+    names: &[String],
+    log: impl FnMut(String),
+) -> Result<Vec<InstanceScan>> {
+    scan_instances(install, names, false, false, &Control::default(), log)
+}
+
+fn scan_instances(
+    install: &Installation,
+    names: &[String],
+    start_offline: bool,
+    for_review: bool,
+    control: &Control,
     mut log: impl FnMut(String),
 ) -> Result<Vec<InstanceScan>> {
     let names = validate_names(install, names)?;
@@ -256,8 +276,12 @@ pub fn scan(
             match with_running(install, name, start_offline, &mut log, |backend, _| {
                 let client = backend.adb()?;
                 let packages = client.candidates()?;
-                let all = packages.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
-                let plan = engine::guest_plan_connected(client, &packages, &all, true)?;
+                let plan = if for_review {
+                    let all = packages.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+                    Some(engine::guest_plan_connected(client, &packages, &all, true))
+                } else {
+                    None
+                };
                 Ok((client.guest.clone(), packages, plan))
             }) {
                 Ok((guest, packages, plan)) => InstanceScan {
@@ -265,7 +289,7 @@ pub fn scan(
                     guest: Some(guest),
                     packages,
                     error: None,
-                    snapshot: Some(plan),
+                    snapshot: plan,
                 },
                 Err(error) => InstanceScan {
                     instance: name.clone(),
@@ -288,6 +312,7 @@ pub fn review(
     mut log: impl FnMut(String),
 ) -> Result<BatchPlan> {
     ensure!(!scans.is_empty(), "Scan the selected instances first");
+    let selected = selected.iter().collect::<BTreeSet<_>>();
     let entries = scans
         .iter()
         .enumerate()
@@ -328,7 +353,7 @@ pub fn review(
                     plan.issues
                         .retain(|issue| !issue.label.starts_with("Android animation:"));
                 }
-                for name in selected.iter().collect::<BTreeSet<_>>() {
+                for &name in &selected {
                     if !crate::adb::reviewed_package(name) {
                         plan.issues.push(transaction::ApplyIssue::skipped(
                             format!("Disable {name}"),

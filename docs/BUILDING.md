@@ -27,6 +27,12 @@ cargo test --locked --all-targets
 cargo build --release --locked
 ```
 
+## Measure automated coverage
+
+Run `pwsh -File tools/coverage.ps1` from an administrator shell with `llvm-cov` and `llvm-profdata` on PATH. Use the LLVM major version reported by `rustc -vV`. This builds the application and tests with Rust coverage instrumentation, including the CLI integration tests. Those tests create temporary fixtures for the player, package state, ADB and recovery data.
+
+The script writes `target/coverage/summary.csv` and `target/coverage/tests.lcov`. The CSV counts mapped production lines under `src`, excluding the separate UI test file and trailing inline test modules. Manual live tests do not contribute to the percentage. Use `cargo clean` to remove the generated build and coverage directories after reviewing the report.
+
 ## Optional live copy test
 
 With BlueStacks 5 and BlueStacks X installed, close the players and manager and run the following in an administrator shell.

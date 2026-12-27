@@ -573,15 +573,7 @@ impl Client {
     pub fn package_state(&self, name: &str) -> Result<u8> {
         ensure!(valid_package(name), "Invalid package name");
         let dump = self.idempotent_shell(&format!("dumpsys package {}", quote(name)))?;
-        static STATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"(?m)^\s*User 0: [^\n]*\benabled=(\d+)\b").unwrap()
-        });
-        let caps = STATE
-            .captures(&dump)
-            .context("Package is absent or its enabled state cannot be read")?;
-        let value = caps[1].parse()?;
-        ensure!(value <= 4, "Unsupported package state");
-        Ok(value)
+        user_zero_state(&dump).with_context(|| format!("Read Android package state for {name}"))
     }
     pub fn set_package_state(&self, name: &str, state: u8) -> Result<()> {
         ensure!(valid_package(name), "Invalid package");
@@ -604,35 +596,26 @@ impl Client {
     }
     pub fn candidates(&self) -> Result<Vec<Package>> {
         let installed = self.idempotent_shell("pm list packages --user 0")?;
-        let installed = installed
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("package:"))
-            .collect::<std::collections::BTreeSet<_>>();
-        ensure!(
-            !installed.is_empty(),
-            "Android returned no installed packages. Wait for the home screen and scan again."
+        reviewed_candidates(&installed, |name| self.package_state(name))
+    }
+    /// One read-only round trip on the usual path. Old images can interleave
+    /// diagnostics with the output, so fall back to independent reads if needed.
+    pub(crate) fn animation_snapshot(&self) -> [Result<Option<String>>; 3] {
+        let read = format!(
+            r#"for key in {}; do v=$(settings get global "$key") || break; printf '%s=%s\n' "$key" "$v"; done"#,
+            ANIMATIONS.join(" ")
         );
-        let mut result = Vec::new();
-        for &(name, reason, recommended) in REVIEWED_PACKAGES {
-            if installed.contains(name) {
-                result.push(Package {
-                    name: name.into(),
-                    enabled: self.package_state(name)?,
-                    reason: reason.into(),
-                    recommended,
-                });
-            }
+        if let Ok(text) = self.idempotent_shell(&read)
+            && let Some(snapshot) = parse_animations(&text)
+        {
+            return snapshot.map(Ok);
         }
-        Ok(result)
+        std::array::from_fn(|i| self.setting(ANIMATIONS[i]))
     }
     pub fn setting(&self, name: &str) -> Result<Option<String>> {
         ensure!(ANIMATIONS.contains(&name), "Unsupported Android setting");
         let v = self.idempotent_shell(&format!("settings get global {name}"))?;
-        Ok(if v.trim() == "null" {
-            None
-        } else {
-            Some(v.trim().into())
-        })
+        animation_value(v.trim())
     }
     pub fn set_setting(&self, name: &str, value: Option<&str>) -> Result<()> {
         ensure!(ANIMATIONS.contains(&name), "Unsupported Android setting");
@@ -693,9 +676,154 @@ pub const ANIMATIONS: &[&str] = &[
     "animator_duration_scale",
 ];
 
+fn user_zero_state(dump: &str) -> Result<u8> {
+    // Android 13 also emits bare "User 0:" headings in other sections.
+    // Only an exact enabled field on the user row describes package state.
+    let mut fields = dump
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("User 0:"))
+        .flat_map(str::split_ascii_whitespace)
+        .filter_map(|f| f.strip_prefix("enabled="));
+    let value: u8 = fields.next().context("Missing enabled state")?.parse()?;
+    ensure!(
+        fields.next().is_none() && value <= 4,
+        "Unsupported package state"
+    );
+    Ok(value)
+}
+
+fn reviewed_candidates(
+    installed: &str,
+    mut state: impl FnMut(&str) -> Result<u8>,
+) -> Result<Vec<Package>> {
+    let mut present = [false; REVIEWED_PACKAGES.len()];
+    let mut saw_package = false;
+    for name in installed
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("package:"))
+    {
+        saw_package |= !name.is_empty();
+        if let Some(index) = REVIEWED_PACKAGES
+            .iter()
+            .position(|(candidate, _, _)| *candidate == name)
+        {
+            present[index] = true;
+        }
+    }
+    ensure!(
+        saw_package,
+        "Android returned no installed packages. Wait for the home screen and scan again."
+    );
+    REVIEWED_PACKAGES
+        .iter()
+        .zip(present)
+        .filter(|(_, found)| *found)
+        .map(|(&(name, reason, recommended), _)| {
+            Ok(Package {
+                name: name.into(),
+                reason: reason.into(),
+                recommended,
+                enabled: state(name)?,
+            })
+        })
+        .collect()
+}
+
+fn animation_value(value: &str) -> Result<Option<String>> {
+    if value == "null" {
+        return Ok(None);
+    }
+    let number: f64 = value
+        .parse()
+        .context("Android did not return an animation scale")?;
+    ensure!(
+        number.is_finite() && number >= 0.0,
+        "Invalid Android animation scale"
+    );
+    Ok(Some(value.to_owned()))
+}
+
+fn parse_animations(text: &str) -> Option<[Option<String>; 3]> {
+    let mut rows = text.lines();
+    let mut values = [None, None, None];
+    for (index, name) in ANIMATIONS.iter().enumerate() {
+        let (field, value) = rows.next()?.trim().split_once('=')?;
+        if field != *name {
+            return None;
+        }
+        values[index] = animation_value(value).ok()?;
+    }
+    rows.next().is_none().then_some(values)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn package_dump_uses_only_exact_user_zero_fields() {
+        let sample = "User 10: installed=true enabled=4\n    User 0: ceDataInode=3408243 installed=true hidden=false enabled=0 instant=false\n User 0:\n";
+        assert_eq!(user_zero_state(sample).unwrap(), 0);
+        for value in 0..=4 {
+            assert_eq!(
+                user_zero_state(&format!("User 0: enabled={value}\r\n")).unwrap(),
+                value
+            );
+        }
+        for invalid in [
+            "User 1: enabled=0",
+            "User 0: enabled=5",
+            "User 0: enabled=1bad",
+            "User 0: enabled=1\nUser 0: enabled=3",
+            "User 0: not_enabled=1",
+            "User 0:\nenabled=0",
+        ] {
+            assert!(user_zero_state(invalid).is_err(), "{invalid}");
+        }
+    }
+    #[test]
+    fn only_exact_optional_apps_trigger_state_queries() {
+        let input = concat!(
+            "package:com.google.android.gms\npackage:com.android.vending\r\n",
+            "package:com.google.android.gsf\npackage:gg.now.accounts\npackage:com.google.android.webview\n",
+            "package:com.uncube.launcher3\npackage:gg.now.billing.service\npackage:com.android.chrome\n",
+            "package:gg.now.ads.service.support\npackage:com.android.printspooler\n",
+            "package:gg.now.ads.service\npackage:gg.now.ads.service\npackage:com.android.inputmethod.latin\n"
+        );
+        let mut calls = Vec::new();
+        let apps = reviewed_candidates(input, |name| {
+            calls.push(name.to_owned());
+            Ok(0)
+        })
+        .unwrap();
+        assert_eq!(calls, ["gg.now.ads.service", "com.android.printspooler"]);
+        assert!(apps[0].recommended && !apps[1].recommended);
+        assert!(reviewed_candidates("Error: device offline", |_| unreachable!()).is_err());
+        assert!(
+            reviewed_candidates("package:com.android.vending", |_| unreachable!())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(reviewed_candidates(input, |_| anyhow::bail!("lost response")).is_err());
+    }
+    #[test]
+    fn combined_animation_reads_reject_truncated_or_mislabeled_results() {
+        let text = "window_animation_scale=null\r\ntransition_animation_scale=0.00\r\nanimator_duration_scale=1.5";
+        assert_eq!(
+            parse_animations(text).unwrap(),
+            [None, Some("0.00".into()), Some("1.5".into())]
+        );
+        for bad in [
+            "",
+            "window_animation_scale=null",
+            &text.replace("0.00", "NaN"),
+            &text.replace("1.5", "-1"),
+            &text.replace("1.5", "Permission denied"),
+            &text.replace("transition", "window"),
+            &format!("{text}\nextra"),
+        ] {
+            assert!(parse_animations(bad).is_none(), "{bad}");
+        }
+    }
     #[test]
     fn idempotent_write_recovers_when_the_acknowledgement_is_lost() {
         let mut state = 0;

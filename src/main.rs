@@ -57,9 +57,21 @@ enum Action {
         apply: bool,
         #[arg(long)]
         maximum: bool,
-        /// Start with nothing selected (omit default ads, statistics and download changes).
+        /// Omit the recommended ads, statistics, download and Store startup changes.
         #[arg(long, conflicts_with = "maximum")]
         no_defaults: bool,
+        /// Start on the home screen instead of opening BlueStacks Store.
+        #[arg(long)]
+        skip_store: bool,
+        /// Stop BlueStacks from sharing game activity with Discord.
+        #[arg(long)]
+        disable_discord: bool,
+        /// Stop creating Windows desktop shortcuts for newly installed apps.
+        #[arg(long)]
+        no_desktop_shortcuts: bool,
+        /// Pause the verified BlueStacksHelper_nxt scheduled task (manual option).
+        #[arg(long)]
+        pause_helper: bool,
         #[arg(long)]
         cloud: bool,
         #[arg(long)]
@@ -193,7 +205,13 @@ fn run_cli() -> Result<()> {
         return json(&backup_cleanup::list(&root)?);
     }
     if let Some(Action::VerifyBackups) = args.command {
-        return json(&backup_cleanup::audit(&root)?);
+        let report = backup_cleanup::audit(&root)?;
+        json(&report)?;
+        anyhow::ensure!(
+            report.iter().all(|r| r.verified && r.problem.is_none()),
+            "One or more recovery copies failed verification"
+        );
+        return Ok(());
     }
     if let Some(Action::CleanupBackups) = args.command {
         return json(&backup_cleanup::prune(&root, |s| eprintln!("{s}"))?);
@@ -292,6 +310,10 @@ fn run_cli() -> Result<()> {
             apply,
             maximum,
             no_defaults,
+            skip_store,
+            disable_discord,
+            no_desktop_shortcuts,
+            pause_helper,
             cloud,
             remove_x,
             remove_services,
@@ -312,6 +334,10 @@ fn run_cli() -> Result<()> {
             } else {
                 HostOptions::default()
             };
+            o.skip_store |= skip_store;
+            o.disable_discord |= disable_discord;
+            o.no_desktop_shortcuts |= no_desktop_shortcuts;
+            o.pause_helper |= pause_helper;
             o.cloud |= cloud;
             o.remove_x |= remove_x;
             o.remove_services |= remove_services;
@@ -338,10 +364,7 @@ fn run_cli() -> Result<()> {
             if names.len() == 1 {
                 json(&engine::guest_scan(&install, &names[0])?.1)?;
             } else {
-                let scans =
-                    batch::scan(&install, &names, false, &batch::Control::default(), |s| {
-                        eprintln!("{s}")
-                    })?;
+                let scans = batch::packages(&install, &names, |s| eprintln!("{s}"))?;
                 json(&scans)?;
                 anyhow::ensure!(
                     scans.iter().all(|s| s.error.is_none()),
@@ -394,9 +417,8 @@ fn run_cli() -> Result<()> {
                 animations,
                 recommended,
             )?;
-            drop(client);
             if apply {
-                let result = transaction::apply(plan, &root, |s| eprintln!("{s}"))?;
+                let result = transaction::apply_guest(plan, &root, client, |s| eprintln!("{s}"))?;
                 json(&result)?;
                 anyhow::ensure!(!result.has_issues(), "{}", result.summary());
             } else {

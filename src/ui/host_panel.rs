@@ -47,7 +47,15 @@ impl App {
                 .into();
     }
     fn host_primary(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Cleanup for all instances");
+        ui.strong("Ads and recommendations");
+        if self.options.remove_x {
+            ui.label(RichText::new("Store startup will stop with Store removal.").color(ACCENT));
+        } else {
+            ui.checkbox(
+                &mut self.options.skip_store,
+                "Skip the BlueStacks Store on startup",
+            );
+        }
         ui.checkbox(
             &mut self.options.ads,
             "Reduce BlueStacks ads and startup banners",
@@ -57,7 +65,6 @@ impl App {
                 .small()
                 .color(MUTED),
         );
-        ui.label(RichText::new("The home screen's 'Popular games to play' row uses the launcher. See Network for launcher isolation (KernelSU or Magisk required).").small().color(MUTED));
         ui.checkbox(
             &mut self.options.hide_title_bar_offers,
             "Hide title bar offers (player edit)",
@@ -65,12 +72,14 @@ impl App {
         ui.label(RichText::new("Hides downloaded shortcuts such as Play & Win and Get Prime. Edits HD-Player.exe for all instances and changes its digital signature. Undo in Backups & restore.").small().color(MUTED));
         ui.checkbox(
             &mut self.options.telemetry,
-            "Disable BlueStacks statistics reporting",
+            "Reduce BlueStacks usage reporting",
         );
         ui.checkbox(
             &mut self.options.smart_downloads,
             "Stop automatic game downloads",
         );
+        ui.add_space(6.0);
+        ui.strong("Cloud apps and services");
         ui.checkbox(
             &mut self.options.cloud,
             "Disable cloud, rewards and AI integrations",
@@ -109,7 +118,29 @@ impl App {
             }
         });
         ui.add_space(12.0);
-        ui.strong("Shared performance & tools");
+        ui.strong("Windows and connected apps");
+        ui.checkbox(
+            &mut self.options.disable_discord,
+            "Stop sharing game activity with Discord",
+        );
+        ui.checkbox(
+            &mut self.options.no_desktop_shortcuts,
+            "Stop new desktop shortcuts",
+        );
+        ui.label(
+            RichText::new("Applies to future installs. Existing shortcuts stay in place.")
+                .small()
+                .color(MUTED),
+        );
+        ui.checkbox(
+            &mut self.options.pause_helper,
+            "Pause the scheduled BlueStacks helper",
+        );
+        ui.label(
+            RichText::new("Manual option. This can also pause maintenance checks. Restore the change to resume them.")
+                .small()
+                .color(MUTED),
+        );
         ui.checkbox(&mut self.options.gpu, "Prefer the high-performance GPU");
         ui.checkbox(
             &mut self.options.enable_adb,
@@ -129,7 +160,7 @@ impl App {
         Self::heading(
             ui,
             "Debloat & tune",
-            "Choose what to change, then review the details before applying. Recommended leaves the player file and cloud apps alone.",
+            "Recommended reduces ads and opens the home screen first. Review the changes before applying.",
         );
         self.instance_selection(ui);
         ui.horizontal_wrapped(|ui| {
@@ -158,7 +189,7 @@ impl App {
         if self.maximum_selected && self.options.performance == Performance::Keep {
             egui::Frame::group(ui.style()).inner_margin(12.0).show(ui,|ui|{
             ui.strong("Maximum keeps your CPU and RAM settings");
-            ui.label("Also selects cloud removal, a 240 FPS limit, local ADB, ad filtering and two reversible player edits. These hide title bar offers and keep your choices after restart.");
+            ui.label("Also selects cloud removal, a 240 FPS limit, local ADB, ad filtering, Discord activity and shortcut cleanup. Two reversible player edits hide title bar offers and keep your choices after restart.");
             ui.label(RichText::new("Review Android apps and Network separately. Android network filters need KernelSU or Magisk.").color(MUTED));
         });
         }

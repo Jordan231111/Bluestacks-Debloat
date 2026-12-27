@@ -1,12 +1,14 @@
 //! Fixed retention for completed recovery points. Live installation files are never deleted.
-use crate::{platform, root_files, transaction};
+use crate::{
+    platform::{self, check_plain_path as plain},
+    root_files, transaction,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -51,17 +53,6 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .get(key)
         .and_then(Value::as_str)
         .with_context(|| format!("Missing recovery field: {key}"))
-}
-fn plain(path: &Path) -> Result<()> {
-    for ancestor in path.ancestors() {
-        let meta = fs::symlink_metadata(ancestor)?;
-        ensure!(
-            meta.file_attributes() & 0x400 == 0,
-            "Recovery path contains a link or junction: {}",
-            ancestor.display()
-        );
-    }
-    Ok(())
 }
 fn read(root: &Path, path: &Path, kind: Kind) -> Result<Value> {
     plain(path)?;

@@ -146,6 +146,62 @@ fn shortcut_references(bytes: &[u8], roots: &[(PathBuf, &str)]) -> bool {
     );
     references(&shifted, roots)
 }
+fn directory_operation(
+    install: &Installation,
+    original: &Path,
+    marker: Option<&str>,
+    id: &str,
+) -> Result<Operation> {
+    // Check the original spelling first. Canonicalizing a junction here would
+    // lose evidence that the user profile or product folder was redirected.
+    platform::check_plain_path(original)?;
+    let path = platform::absolute(original)?;
+    ensure!(
+        path.is_dir()
+            && !path.join("HD-Player.exe").exists()
+            && !path.join("Engine").exists()
+            && !path.join("bluestacks.conf").exists()
+            && [&install.install_dir, &install.data_dir]
+                .iter()
+                .all(|protected| !platform::within_directory(&path, protected)
+                    && !platform::within_directory(protected, &path)),
+        "Cloud removal target overlaps emulator files"
+    );
+    if let Some(marker) = marker {
+        ensure!(
+            path.join(marker).is_file(),
+            "Cloud product marker disappeared"
+        );
+        platform::check_plain_path(&path.join(marker))?;
+    }
+    let stash = path
+        .parent()
+        .context("Cloud path has no parent")?
+        .join(".BlueStacksDebloat-backups")
+        .join(id)
+        .join(path.file_name().context("Cloud folder has no name")?);
+    ensure!(
+        !stash.try_exists()? && !stash.starts_with(&path),
+        "Invalid removal backup path"
+    );
+    platform::check_plain_parents(&stash)?;
+    let label = if marker.is_some() {
+        "Remove cloud app"
+    } else {
+        "Remove cloud profile or cache"
+    };
+    Ok(Operation {
+        label: format!("{label} and save a recovery copy of {}", path.display()),
+        target: Target::Directory {
+            fingerprint: String::new(),
+            path,
+            stash,
+        },
+        before: Value::Present(true),
+        after: Value::Present(false),
+    })
+}
+
 pub fn add_removal(
     install: &Installation,
     x: bool,
@@ -156,44 +212,7 @@ pub fn add_removal(
     let roots = cloud_roots(x, services);
     let id = uuid::Uuid::new_v4().to_string();
     for (root, marker) in &roots {
-        let root = platform::absolute(root)?;
-        ensure!(
-            !platform::within_directory(&root, &install.install_dir)
-                && !platform::within_directory(&install.install_dir, &root)
-                && !platform::within_directory(&root, &install.data_dir)
-                && !platform::within_directory(&install.data_dir, &root)
-                && !root.join("HD-Player.exe").exists()
-                && !root.join("bluestacks.conf").exists(),
-            "Cloud removal target overlaps emulator files"
-        );
-        ensure!(
-            root.join(marker).is_file(),
-            "Cloud product marker disappeared"
-        );
-        let stash = root
-            .parent()
-            .context("Cloud path has no parent")?
-            .join(".BlueStacksDebloat-backups")
-            .join(&id)
-            .join(root.file_name().unwrap());
-        // Both paths are absolute and the archive is a sibling on the same drive.
-        ensure!(
-            !stash.exists() && stash.is_absolute() && !stash.starts_with(&root),
-            "Invalid removal backup path"
-        );
-        operations.push(Operation {
-            label: format!(
-                "Remove {} from its active location (keep recovery copy)",
-                root.display()
-            ),
-            target: Target::Directory {
-                fingerprint: String::new(),
-                path: root,
-                stash,
-            },
-            before: Value::Present(true),
-            after: Value::Present(false),
-        });
+        operations.push(directory_operation(install, root, Some(marker), &id)?);
     }
     // Cloud-only user profiles and updater caches; never the emulator's data root.
     for (enabled, variable, folder) in [
@@ -211,32 +230,15 @@ pub fn add_removal(
         if !path.is_dir() {
             continue;
         }
-        let path = platform::absolute(&path)?;
-        ensure!(
-            !path.join("HD-Player.exe").exists()
-                && !path.join("Engine").exists()
-                && !path.join("bluestacks.conf").exists(),
-            "Cloud cache overlaps emulator data"
-        );
-        let stash = path
-            .parent()
-            .context("Missing cloud profile parent")?
-            .join(".BlueStacksDebloat-backups")
-            .join(&id)
-            .join(path.file_name().unwrap());
-        operations.push(Operation {
-            label: format!(
-                "Remove cloud profile/cache: {} (keep recovery copy)",
-                path.display()
-            ),
-            target: Target::Directory {
-                fingerprint: String::new(),
-                path,
-                stash,
-            },
-            before: Value::Present(true),
-            after: Value::Present(false),
-        });
+        let profile = directory_operation(install, &path, None, &id)?;
+        if let Target::Directory { path, .. } = &profile.target {
+            if operations.iter().any(|op| matches!(&op.target, Target::Directory {path: root, ..} if platform::within_directory(path,root))) {
+                continue;
+            }
+            ensure!(!operations.iter().any(|op| matches!(&op.target, Target::Directory {path: root, ..} if platform::within_directory(root,path))),
+                "A cloud cache contains an application folder. Inspect the folders before retrying.");
+        }
+        operations.push(profile);
     }
     // Keep Windows registrations and their precise types so restoration is lossless.
     let mut seen = BTreeSet::new();
@@ -394,6 +396,78 @@ pub fn add_removal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cloud_directory_requires_the_correct_marker_and_a_separate_recovery_path() {
+        let t = tempfile::tempdir().unwrap();
+        let install = Installation {
+            install_dir: t.path().join("player"),
+            data_dir: t.path().join("data"),
+            version: "fixture".into(),
+            source: "fixture".into(),
+        };
+        let candidate = t.path().join("BlueStacks X");
+        fs::create_dir(&candidate).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let marker = "BlueStacks X.exe";
+        assert!(directory_operation(&install, &candidate, Some(marker), &id).is_err());
+        fs::write(candidate.join(marker), []).unwrap();
+        let op = directory_operation(&install, &candidate, Some(marker), &id).unwrap();
+        let Target::Directory {
+            path,
+            stash,
+            fingerprint,
+        } = op.target
+        else {
+            panic!()
+        };
+        assert!(fingerprint.is_empty());
+        assert_eq!(path.file_name(), stash.file_name());
+        assert!(
+            stash.starts_with(
+                path.parent()
+                    .unwrap()
+                    .join(".BlueStacksDebloat-backups")
+                    .join(&id)
+            )
+        );
+        assert!(!stash.try_exists().unwrap());
+        fs::create_dir_all(&stash).unwrap();
+        assert!(directory_operation(&install, &candidate, Some(marker), &id).is_err());
+        fs::create_dir_all(install.data_dir.join("nested")).unwrap();
+        for target in [
+            t.path().to_owned(),
+            install.data_dir.clone(),
+            install.data_dir.join("nested"),
+        ] {
+            assert!(directory_operation(&install, &target, None, &id).is_err());
+        }
+    }
+
+    #[test]
+    fn redirected_cloud_profile_does_not_select_the_link_target() {
+        let t = tempfile::tempdir().unwrap();
+        let install = Installation {
+            install_dir: t.path().join("player"),
+            data_dir: t.path().join("data"),
+            version: "fixture".into(),
+            source: "fixture".into(),
+        };
+        let other = t.path().join("other");
+        let link = t.path().join("bluestacks-services");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("keep"), b"unrelated").unwrap();
+        if let Err(e) = std::os::windows::fs::symlink_dir(&other, &link) {
+            if e.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("{e}");
+        }
+        assert!(
+            directory_operation(&install, &link, None, &uuid::Uuid::new_v4().to_string()).is_err()
+        );
+        assert!(platform::check_plain_parents(&link.join("new/backup")).is_err());
+        assert_eq!(fs::read(other.join("keep")).unwrap(), b"unrelated");
+    }
     #[test]
     fn cloud_registration_and_shortcut_matching_respects_directory_boundaries() {
         let roots = [(

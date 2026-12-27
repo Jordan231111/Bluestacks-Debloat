@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.5 — 2026-12-26
+
+- Open the home screen on startup with Recommended cleanup. Add independent choices for Discord activity and automatic desktop shortcuts. Show the actual shared settings on Overview, including switches BlueStacks turns back on.
+- Add a manual pause and restore for the verified BlueStacks helper task. A helper-only operation keeps running players open.
+- Skip unnecessary Android settings reads during package listing. Read animation scales together and preserve disabled or faster settings. Limit instance argument checks to players from the selected installation.
+- Improve cloud directory checks, reduce redundant hashing, reject invalid disk ranges and return a failing exit status for a failed backup audit.
+- Add an automated coverage report, CLI integration tests, isolated Android fixtures and disk recovery tests. Validate on BlueStacks 5.22.297.1001 with fresh Android 7 and 13 instances.
+
 ## 1.1.4 — 2026-12-26
 
 - Align the native rooting flow with BluestacksRoot v23.3 at `eefcc3e`, using the same existing Magisk payload and guest templates.

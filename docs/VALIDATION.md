@@ -1,5 +1,33 @@
 # Validation record
 
+## 1.1.5 cleanup, performance and coverage — 2026-12-26
+
+The official Windows download and [BlueStacks 5.22 release notes](https://support.bluestacks.com/hc/en-us/articles/34359017537549-BlueStacks-5-22-Release-Notes) pointed to **5.22.297.1001**. The installer and updated player both passed Windows signature verification. The test used two fresh instances on that build, Android 7.1.1 (Nougat 32-bit) and Android 13.
+
+### Live results
+
+- Recommended applied 13 local settings. On the next boot the player opened the home screen. Nine remote feature flags changed back, and the launcher still displayed its own recommendations. Overview now shows per-group status so these changes can be checked after restart.
+- Maximum applied 48 changes including the real Store, Services, their startup entries, profiles, registrations and shortcuts. A repeat review reported zero changes. Restoring matched all 13 original operation states and 890 file hashes across the affected folders, player, settings, hosts file, shortcuts and original Android data disks.
+- A separate restart test used 24 host changes including feature persistence and seven guest changes. Both queues reviewed clean after cold boots. The only package state difference was the Nougat Android ad service. The Play Store, Google account and framework services, browser, WebView, keyboard, billing and launcher package states were unchanged. No account login was attempted. The seven original guest values, host settings and signed player were restored.
+- Verified that the scheduled helper could be paused, reviewed as already paused and restored to the exact prior task definition. Both running player PIDs survived a helper-only apply and restore. The helper is deliberately manual because pausing scheduled checks may also affect maintenance.
+- Five paired wall-clock runs on the same two running guests compared 1.1.4 with the optimized Android scan path. The build order alternated. Median package listing fell from 2.84 s to 2.20 s. Median guest review was similar at 2.68 s and 2.66 s. Each review found the same seven changes. These local samples exclude boot time.
+- The separate disposable-copy Store test passed. Root installation and rooted network writes were not rerun on this build. Earlier root validation is recorded below.
+
+### Automated coverage
+
+The [coverage script](../tools/coverage.ps1) measured only mapped production lines under `src` on Windows. It excluded the test sources and manual live runs. The baseline used a separate build of commit `8379320`. Totals can vary slightly with Windows process and error paths.
+
+| Area | Baseline | 1.1.5 |
+|---|---:|---:|
+| All production code | 50.9% (4,386 / 8,622) | 68.0% (6,170 / 9,078) |
+| Android bridge | 9.8% | 70.8% |
+| Android queues | 47.7% | 88.8% |
+| Cloud cleanup | 14.2% | 88.9% |
+| CLI entry point | 0.0% | 71.9% |
+| Virtual disks | 14.0% | 49.9% |
+
+The 145 automated tests include isolated CLI and Android fixtures, exact instance ownership, recovery after a changed guest identity, 128 host option combinations, malformed partition tables and preservation of neighboring disk bytes. Rooted network controls and live disk attachment remain less covered than the ordinary cleanup paths.
+
 ## 1.1.4 rooting alignment — 2026-12-26
 
 Compared the native root stages with BluestacksRoot v23.3 at `eefcc3e8c80672e9ac0a19a6c9544ecceb4d2ad2`. All existing embedded payloads and guest templates matched. The companion's patch and the native patch produced identical player bytes on the installed build.

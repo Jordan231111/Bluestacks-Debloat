@@ -156,6 +156,12 @@ impl App {
             } else {
                 let hint = if self.batch_plan.is_some() {
                     "Apply processes the ready Android instances one at a time. See unavailable instances below."
+                } else if self
+                    .plan
+                    .as_ref()
+                    .is_some_and(|p| p.guest.is_none() && !p.requires_shutdown())
+                {
+                    "Only the scheduled helper changes. BlueStacks can stay open."
                 } else if self.plan.as_ref().is_some_and(|p| p.guest.is_none()) {
                     if self.snapshot.as_ref().is_some_and(|s| s.admin) {
                         "Apply automatically closes BlueStacks and its companions before making these changes."

@@ -31,6 +31,10 @@ pub enum Target {
         path: PathBuf,
     },
     Registry(RegistryPath),
+    ScheduledHelper {
+        helper: PathBuf,
+        definition: String,
+    },
     RegistryTree {
         machine: bool,
         view32: bool,
@@ -153,9 +157,42 @@ pub fn change_count(target: &Target) -> usize {
         _ => 1,
     }
 }
+
+// A manually constructed plan must obey the same boundaries as the UI and CLI.
+fn validate_target(target: &Target, android: bool) -> Result<()> {
+    let allowed = match target {
+        Target::Package { name } => android && crate::adb::reviewed_package(name),
+        Target::Setting { name } => android && crate::adb::ANIMATIONS.contains(&name.as_str()),
+        Target::RootModule => android,
+        _ => !android,
+    };
+    ensure!(
+        allowed,
+        "Target is outside the reviewed options for this operation"
+    );
+    Ok(())
+}
 impl Plan {
+    pub fn requires_shutdown(&self) -> bool {
+        self.guest.is_none()
+            && self
+                .operations
+                .iter()
+                .any(|op| !matches!(op.target, Target::ScheduledHelper { .. }))
+    }
     pub fn summary(&self) -> serde_json::Value {
-        serde_json::json!({"title":self.title,"installation":self.installation,"instance":self.guest.as_ref().map(|g|&g.instance),"notes":self.notes,"issues":self.issues,"changes":self.operations.iter().map(|o|serde_json::json!({"label":o.label,"target":o.target,"before":describe(&o.before),"after":describe(&o.after)})).collect::<Vec<_>>()})
+        serde_json::json!({
+            "title": self.title,
+            "installation": self.installation,
+            "instance": self.guest.as_ref().map(|g| &g.instance),
+            "requires_shutdown": self.requires_shutdown(),
+            "notes": self.notes,
+            "issues": self.issues,
+            "changes": self.operations.iter().map(|op| serde_json::json!({
+                "label":op.label, "target":op.target,
+                "before":describe(&op.before), "after":describe(&op.after)
+            })).collect::<Vec<_>>()
+        })
     }
 }
 fn describe(v: &Value) -> String {
@@ -224,6 +261,9 @@ impl Backend {
                 Err(e) => Err(e.into()),
             },
             Target::Registry(p) => read_registry(p),
+            Target::ScheduledHelper { helper, definition } => {
+                crate::scheduled_helper::read(helper, definition)
+            }
             Target::RegistryTree {
                 machine,
                 view32,
@@ -269,6 +309,13 @@ impl Backend {
             // This checks the current bytes both before staging and immediately
             // before replacement, including retries after sharing conflicts.
             platform::atomic_write_checked(path, expected, bytes)
+        } else if let (Target::Directory { .. }, Value::Present(active), Value::Present(next)) =
+            (target, before, after)
+        {
+            // Directory writes already verify source, destination and the full
+            // tree hash at the point of the move. Avoid an extra full traversal.
+            ensure!(active != next, "Directory operation must switch locations");
+            self.write(target, after)
         } else {
             if self.read(target)? != *before {
                 return Err(platform::WriteConflict(
@@ -291,6 +338,7 @@ impl Backend {
                 _ => bail!("Invalid file state"),
             },
             Target::Registry(p) => write_registry(p, v)?,
+            Target::ScheduledHelper { .. } => crate::scheduled_helper::set(v)?,
             Target::RegistryTree {
                 machine,
                 view32,
@@ -322,20 +370,19 @@ impl Backend {
                 } else {
                     (path, stash)
                 };
-                ensure!(
-                    !to.exists() && from.is_dir(),
-                    "Directory move conflicts with an existing destination"
-                );
-                ensure!(
-                    &tree_hash(from)? == fingerprint,
-                    "Directory changed since backup"
-                );
+                if to.try_exists()? || !from.is_dir() || &tree_hash(from)? != fingerprint {
+                    return Err(platform::WriteConflict("Directory or destination changed since review. Its contents were preserved.".into()).into());
+                }
                 // Source and destination are fixed, absolute paths on the same volume.
                 ensure!(
                     from.is_absolute() && to.is_absolute(),
                     "Refusing relative directory move"
                 );
-                fs::create_dir_all(to.parent().context("Missing destination parent")?)?;
+                platform::check_plain_path(from)?;
+                platform::check_plain_parents(to)?;
+                let parent = to.parent().context("Missing destination parent")?;
+                fs::create_dir_all(parent)?;
+                platform::check_plain_path(parent)?;
                 fs::rename(from, to).with_context(|| {
                     format!(
                         "Move {} to {}; a file is still in use after automatic shutdown",
@@ -589,6 +636,7 @@ fn save(dir: &Path, journal: &Journal) -> Result<()> {
 
 mod apply;
 pub use apply::apply;
+pub use apply::apply_guest;
 pub(crate) use apply::apply_locked;
 fn restore_entry(
     dir: &Path,
@@ -695,7 +743,13 @@ pub fn restore(dir: &Path, root: &Path, mut log: impl FnMut(String)) -> Result<(
                 _ => None,
             })
             .collect::<Vec<_>>();
-        crate::shutdown::stop_with_cloud(&journal.installation, &cloud_paths, &mut log)?;
+        if journal
+            .entries
+            .iter()
+            .any(|e| !matches!(e.target, Target::ScheduledHelper { .. }))
+        {
+            crate::shutdown::stop_with_cloud(&journal.installation, &cloud_paths, &mut log)?;
+        }
     }
     let backend = Backend::new(journal.guest.as_ref())?;
     restore_entries(dir, &mut journal, &backend, &mut log)

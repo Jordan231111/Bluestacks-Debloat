@@ -301,8 +301,11 @@ impl Disk {
                     }
                     let start = u64::from_le_bytes(e[32..40].try_into()?);
                     let end = u64::from_le_bytes(e[40..48].try_into()?);
-                    ensure!(end >= start, "Invalid GPT partition range");
-                    candidates.push(sectors(start, end - start + 1, self.length)?);
+                    let length = end
+                        .checked_sub(start)
+                        .and_then(|n| n.checked_add(1))
+                        .context("Invalid GPT partition range")?;
+                    candidates.push(sectors(start, length, self.length)?);
                 }
             } else {
                 candidates.extend(mbr_regions(&head[..512], self.length)?);
@@ -313,8 +316,12 @@ impl Disk {
             if r.length < 4096 {
                 continue;
             }
-            let b = self.read_at(r.start, 4096)?;
-            if b[0x438..0x43a] == [0x53, 0xef] {
+            let block = if r.start == 0 {
+                &head
+            } else {
+                &self.read_at(r.start, 4096)?
+            };
+            if block[0x438..0x43a] == [0x53, 0xef] {
                 found.push(r);
             }
         }
@@ -459,6 +466,91 @@ pub fn copy_exact(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::io::IntoRawHandle;
+
+    // Exercise the same bounded file IO without attaching a real VHD. The
+    // duplicate gives Disk::drop a valid owned Windows handle to close.
+    fn image(bytes: &[u8]) -> Disk {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(bytes).unwrap();
+        Disk {
+            handle: file.try_clone().unwrap().into_raw_handle(),
+            file: Some(file),
+            device: "temporary test file".into(),
+            attached: false,
+            length: bytes.len() as u64,
+            read_only: true,
+        }
+    }
+    fn gpt(start: u64, end: u64) -> Vec<u8> {
+        let mut bytes = vec![0; 16384];
+        bytes[510..512].copy_from_slice(&[0x55, 0xaa]);
+        bytes[512..520].copy_from_slice(b"EFI PART");
+        bytes[524..528].copy_from_slice(&92u32.to_le_bytes());
+        bytes[584..592].copy_from_slice(&2u64.to_le_bytes());
+        bytes[592..596].copy_from_slice(&4u32.to_le_bytes());
+        bytes[596..600].copy_from_slice(&128u32.to_le_bytes());
+        bytes[1024] = 1;
+        bytes[1056..1064].copy_from_slice(&start.to_le_bytes());
+        bytes[1064..1072].copy_from_slice(&end.to_le_bytes());
+        let crc = crc32fast::hash(&bytes[1024..1536]);
+        bytes[600..604].copy_from_slice(&crc.to_le_bytes());
+        let crc = crc32fast::hash(&bytes[512..604]);
+        bytes[528..532].copy_from_slice(&crc.to_le_bytes());
+        bytes[4096 + 0x438..4096 + 0x43a].copy_from_slice(&[0x53, 0xef]);
+        bytes
+    }
+    #[test]
+    fn gpt_checks_header_table_and_inclusive_sector_bounds() {
+        let good = gpt(8, 15);
+        assert_eq!(
+            image(&good).ext4().unwrap(),
+            Region {
+                start: 4096,
+                length: 4096
+            }
+        );
+        for index in [524, 552, 1160, 4096 + 0x438] {
+            let mut damaged = good.clone();
+            damaged[index] ^= 1;
+            assert!(image(&damaged).ext4().is_err(), "{index}");
+        }
+        for (start, end) in [(0, u64::MAX), (16, 8), (8, 32)] {
+            assert!(image(&gpt(start, end)).ext4().is_err());
+        }
+    }
+    #[test]
+    fn only_one_ext4_region_is_admitted_and_staging_preserves_neighbors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut bytes = vec![0; 16384];
+        bytes[0x438..0x43a].copy_from_slice(&[0x53, 0xef]);
+        assert_eq!(image(&bytes).ext4().unwrap().length, 16384);
+        bytes[510..512].copy_from_slice(&[0x55, 0xaa]);
+        bytes[450] = 0x83;
+        bytes[454..458].copy_from_slice(&8u32.to_le_bytes());
+        bytes[458..462].copy_from_slice(&8u32.to_le_bytes());
+        bytes[4096 + 0x438..4096 + 0x43a].copy_from_slice(&[0x53, 0xef]);
+        assert!(image(&bytes).ext4().is_err());
+        bytes[0x438] = 0;
+        let mut disk = image(&bytes);
+        let region = disk.ext4().unwrap();
+        let staged = tmp.path().join("partition.img");
+        assert!(disk.read_at(1, 512).is_err());
+        assert!(disk.read_at(1024, 513).is_err());
+        disk.carve(region, &staged, |_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), bytes[4096..8192]);
+        assert!(disk.carve(region, &staged, |_, _| {}).is_err());
+        assert!(disk.write_back(region, &staged, |_, _| {}).is_err());
+        disk.read_only = false;
+        std::fs::write(&staged, [1; 512]).unwrap();
+        assert!(disk.write_back(region, &staged, |_, _| {}).is_err());
+        assert_eq!(disk.read_at(0, bytes.len()).unwrap(), bytes);
+        bytes[6144] = 42;
+        std::fs::write(&staged, &bytes[4096..8192]).unwrap();
+        disk.write_back(region, &staged, |done, total| assert_eq!(done, total))
+            .unwrap();
+        assert_eq!(disk.read_at(0, bytes.len()).unwrap(), bytes);
+    }
     #[test]
     fn rejects_out_of_bounds_and_overflowing_partitions() {
         assert!(sectors(u64::MAX, 1, u64::MAX).is_err());

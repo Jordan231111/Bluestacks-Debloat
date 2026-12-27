@@ -22,6 +22,14 @@ pub struct HostOptions {
     pub ads: bool,
     pub telemetry: bool,
     pub smart_downloads: bool,
+    #[serde(default)]
+    pub skip_store: bool,
+    #[serde(default)]
+    pub disable_discord: bool,
+    #[serde(default)]
+    pub no_desktop_shortcuts: bool,
+    #[serde(default)]
+    pub pause_helper: bool,
     pub cloud: bool,
     pub quiet: bool,
     pub performance: Performance,
@@ -43,6 +51,10 @@ impl Default for HostOptions {
             ads: true,
             telemetry: true,
             smart_downloads: true,
+            skip_store: true,
+            disable_discord: false,
+            no_desktop_shortcuts: false,
+            pause_helper: false,
             cloud: false,
             quiet: false,
             performance: Performance::Keep,
@@ -64,6 +76,7 @@ impl HostOptions {
             ads: false,
             telemetry: false,
             smart_downloads: false,
+            skip_store: false,
             ..Self::default()
         }
     }
@@ -71,6 +84,8 @@ impl HostOptions {
     pub fn maximum() -> Self {
         Self {
             cloud: true,
+            disable_discord: true,
+            no_desktop_shortcuts: true,
             quiet: true,
             remove_x: true,
             remove_services: true,
@@ -167,6 +182,9 @@ pub fn host_plan_many(
         (options.ads, rules::ADS),
         (options.telemetry, rules::STATS),
         (options.smart_downloads, rules::DOWNLOADS),
+        (options.skip_store || options.remove_x, rules::STORE_STARTUP),
+        (options.disable_discord, rules::DISCORD),
+        (options.no_desktop_shortcuts, rules::DESKTOP_SHORTCUTS),
         (options.cloud || options.remove_x, rules::CLOUD),
     ] {
         if enabled {
@@ -272,6 +290,20 @@ pub fn host_plan_many(
             }
             Err(error) => issues.push(ApplyIssue::skipped(
                 "GPU preference",
+                format!("{error:#}"),
+                1,
+            )),
+        }
+    }
+    if options.pause_helper {
+        match crate::scheduled_helper::plan(install) {
+            Ok(Some(op)) => {
+                operations.push(op);
+                notes.push("This pauses BlueStacksHelper_nxt for this PC. Scheduled maintenance checks may also stop until you restore this change.".into());
+            }
+            Ok(None) => {}
+            Err(error) => issues.push(ApplyIssue::skipped(
+                "Scheduled BlueStacks helper",
                 format!("{error:#}"),
                 1,
             )),
@@ -390,8 +422,7 @@ pub fn host_plan_many(
         .map(|n| n.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    notes.push(format!("Selected instances: {names}. Shared PC settings affect all instances. Applying closes BlueStacks and its companions."));
-    Ok(Plan {
+    let mut plan = Plan {
         installation: install.clone(),
         guest: None,
         title: format!("Host debloat • {names}"),
@@ -399,7 +430,11 @@ pub fn host_plan_many(
         notes,
         issues,
         atomic_groups,
-    })
+    };
+    if plan.requires_shutdown() {
+        plan.notes.push(format!("Selected instances: {names}. Shared PC settings affect all instances. Applying closes BlueStacks and its companions."));
+    }
+    Ok(plan)
 }
 
 fn hosts_operation(path: std::path::PathBuf) -> Result<Option<Operation>> {
@@ -456,7 +491,7 @@ pub fn guest_plan_with_recommendations(
                 .map(|p| p.name.clone()),
         );
     }
-    guest_plan_connected(adb, &packages, &selection, animations)
+    Ok(guest_plan_connected(adb, &packages, &selection, animations))
 }
 
 pub(crate) fn guest_plan_connected(
@@ -464,9 +499,21 @@ pub(crate) fn guest_plan_connected(
     candidates: &[Package],
     selected: &[String],
     animations: bool,
-) -> Result<Plan> {
-    let install = &adb.guest.installation;
-    let instance = &adb.guest.instance;
+) -> Plan {
+    guest_changes(
+        &adb.guest,
+        candidates,
+        selected,
+        animations.then(|| adb.animation_snapshot()),
+    )
+}
+
+fn guest_changes(
+    guest: &adb::Guest,
+    candidates: &[Package],
+    selected: &[String],
+    animations: Option<[Result<Option<String>>; 3]>,
+) -> Plan {
     let mut operations = Vec::new();
     let mut issues = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -474,7 +521,10 @@ pub(crate) fn guest_plan_connected(
         if !seen.insert(name) {
             continue;
         }
-        let Some(package) = candidates.iter().find(|p| &p.name == name) else {
+        let Some(package) = candidates
+            .iter()
+            .find(|p| &p.name == name && adb::reviewed_package(name))
+        else {
             issues.push(ApplyIssue::skipped(
                 format!("Disable {name}"),
                 "Package is unavailable or outside the reviewed candidate list; left unchanged",
@@ -491,9 +541,9 @@ pub(crate) fn guest_plan_connected(
             });
         }
     }
-    if animations {
-        for name in adb::ANIMATIONS {
-            let before = match adb.setting(name) {
+    if let Some(animations) = animations {
+        for (&name, value) in adb::ANIMATIONS.iter().zip(animations) {
+            let before = match value {
                 Ok(before) => before,
                 Err(error) => {
                     issues.push(ApplyIssue::skipped(
@@ -504,20 +554,33 @@ pub(crate) fn guest_plan_connected(
                     continue;
                 }
             };
-            let after = Some("0.5".into());
-            if before != after {
+            // Respect disabled animations, accessibility preferences and scales
+            // already faster than the requested cap. Unset uses Android's 1x.
+            if before
+                .as_deref()
+                .is_none_or(|v| v.parse::<f64>().is_ok_and(|n| n > 0.5))
+            {
                 operations.push(Operation {
                     label: format!("Shorten Android UI animation: {name}"),
-                    target: Target::Setting {
-                        name: (*name).into(),
-                    },
+                    target: Target::Setting { name: name.into() },
                     before: Value::Text(before),
-                    after: Value::Text(after),
+                    after: Value::Text(Some("0.5".into())),
                 });
             }
         }
     }
-    Ok(Plan{issues,atomic_groups:vec![],installation:install.clone(),guest:Some(adb.guest.clone()),title:format!("Android debloat • {instance}"),operations,notes:vec!["Keep this instance running while applying or restoring Android changes. Disabling preserves app data; restore returns each package to its exact previous enabled state.".into(),"The launcher, Google Play, accounts, billing, keyboard and installed games are excluded from automatic package disabling. Shorter UI animations do not increase game FPS.".into()]})
+    Plan {
+        issues,
+        atomic_groups: vec![],
+        installation: guest.installation.clone(),
+        guest: Some(guest.clone()),
+        title: format!("Android debloat • {}", guest.instance),
+        operations,
+        notes: vec![
+            "Disabled apps keep their data. Restore returns each app to its original state.".into(),
+            "Google Play, accounts, the launcher, billing, keyboards and games are excluded. Faster or disabled animations stay as configured.".into(),
+        ],
+    }
 }
 pub fn refresh(install: &Installation) -> Result<Snapshot> {
     discovery::snapshot(install.clone())
@@ -543,6 +606,186 @@ pub fn root_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn test_guest() -> adb::Guest {
+        adb::Guest {
+            installation: Installation {
+                install_dir: "player".into(),
+                data_dir: "data".into(),
+                version: "test".into(),
+                source: "fixture".into(),
+            },
+            instance: "Pie64_7".into(),
+            identity: "fixture".into(),
+        }
+    }
+    #[test]
+    fn scan_preserves_off_and_fast_animations_and_reports_independent_read_errors() {
+        let guest = test_guest();
+        for current in ["0", "0.0", "0.25", "0.50"] {
+            let plan = guest_changes(
+                &guest,
+                &[],
+                &[],
+                Some([
+                    Ok(Some(current.into())),
+                    Ok(None),
+                    Err(anyhow::anyhow!("read failed")),
+                ]),
+            );
+            assert_eq!(plan.operations.len(), 1);
+            assert_eq!(plan.operations[0].before, Value::Text(None));
+            assert_eq!(plan.operations[0].after, Value::Text(Some("0.5".into())));
+            assert!(
+                matches!(&plan.operations[0].target,Target::Setting{name} if name == "transition_animation_scale")
+            );
+            assert_eq!(plan.issues.len(), 1);
+            assert!(
+                plan.issues[0].skipped && plan.issues[0].label.contains("animator_duration_scale")
+            );
+        }
+        let plan = guest_changes(
+            &guest,
+            &[],
+            &[],
+            Some([
+                Ok(Some("2.0".into())),
+                Ok(Some("1".into())),
+                Ok(Some("0.5".into())),
+            ]),
+        );
+        assert_eq!(plan.operations.len(), 2);
+        assert_eq!(plan.operations[0].before, Value::Text(Some("2.0".into())));
+        assert!(!plan.requires_shutdown());
+    }
+    #[test]
+    fn package_review_ignores_duplicates_and_refuses_out_of_scope_candidates() {
+        let guest = test_guest();
+        let candidates = [
+            ("gg.now.ads.service", 1),
+            ("com.android.printspooler", 3),
+            ("com.google.android.gms", 0),
+        ]
+        .map(|(name, enabled)| Package {
+            name: name.into(),
+            enabled,
+            reason: "fixture".into(),
+            recommended: true,
+        });
+        let selected = [
+            "com.google.android.gms",
+            "gg.now.ads.service",
+            "gg.now.ads.service",
+            "com.android.printspooler",
+            "com.android.vending",
+        ]
+        .map(String::from);
+        let plan = guest_changes(&guest, &candidates, &selected, None);
+        assert_eq!(plan.operations.len(), 1);
+        assert_eq!(plan.operations[0].before, Value::Number(1));
+        assert_eq!(plan.operations[0].after, Value::Number(3));
+        assert!(
+            matches!(&plan.operations[0].target,Target::Package{name} if name=="gg.now.ads.service")
+        );
+        assert_eq!(plan.issues.len(), 2);
+        assert!(plan.issues.iter().all(|issue| issue.skipped));
+    }
+    #[test]
+    fn shared_switches_only_touch_reviewed_keys_and_preserve_account_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = Installation {
+            install_dir: dir.path().into(),
+            data_dir: dir.path().into(),
+            version: "fixture".into(),
+            source: "fixture".into(),
+        };
+        fs::create_dir_all(dir.path().join("Engine/Pie64")).unwrap();
+        for path in [
+            install.player(),
+            install.adb(),
+            dir.path().join("Engine/Pie64/Pie64.bstk"),
+        ] {
+            fs::write(path, []).unwrap();
+        }
+        let protected = [
+            "bst.feature.show_guest_signin",
+            "bst.feature.show_sdk_gp_popup",
+            "bst.enable_sigin_gamelaunch",
+            "bst.feature.skipNowggLogin",
+            "bst.feature.enable_debug_info",
+            "bst.instance.Pie64.google_account_logins",
+            "bst.instance.Pie64.enable_root_access",
+            "bst.dns_server",
+            "bst.guest_login_completed",
+        ];
+        let reviewed = [
+            rules::ADS,
+            rules::STATS,
+            rules::DOWNLOADS,
+            rules::STORE_STARTUP,
+            rules::DISCORD,
+            rules::DESKTOP_SHORTCUTS,
+            rules::CLOUD,
+        ];
+        let mut original = protected
+            .iter()
+            .map(|key| format!("{key}=1\n"))
+            .collect::<String>();
+        for key in reviewed.iter().flat_map(|k| k.iter()) {
+            original.push_str(&format!("{key}=true\n"));
+        }
+        fs::write(install.conf(), &original).unwrap();
+        let snapshot = discovery::snapshot(install).unwrap();
+        for mask in 0..128u8 {
+            let options = HostOptions {
+                ads: mask & 1 != 0,
+                telemetry: mask & 2 != 0,
+                smart_downloads: mask & 4 != 0,
+                skip_store: mask & 8 != 0,
+                disable_discord: mask & 16 != 0,
+                no_desktop_shortcuts: mask & 32 != 0,
+                cloud: mask & 64 != 0,
+                ..HostOptions::empty()
+            };
+            let plan = host_plan(&snapshot, "Pie64", &options).unwrap();
+            assert!(plan.issues.is_empty());
+            if mask == 0 {
+                assert!(plan.operations.is_empty());
+                continue;
+            }
+            let [
+                Operation {
+                    target: Target::Config { edits, .. },
+                    after: Value::Bytes(bytes),
+                    ..
+                },
+            ] = plan.operations.as_slice()
+            else {
+                panic!("Expected one config operation")
+            };
+            let after = Config::parse(String::from_utf8(bytes.clone()).unwrap()).unwrap();
+            for key in protected {
+                assert_eq!(after.get(key), Some("1"), "{key}");
+            }
+            for (bit, keys) in reviewed.iter().enumerate() {
+                for &key in *keys {
+                    assert_eq!(
+                        after.get(key),
+                        Some(if mask & (1 << bit) == 0 {
+                            "true"
+                        } else {
+                            "false"
+                        }),
+                        "{key} at {mask}"
+                    );
+                }
+            }
+            assert_eq!(after.edit(edits, true).unwrap(), original.as_bytes());
+        }
+        assert_eq!(
+            fs::read_to_string(snapshot.installation.conf()).unwrap(),
+            original
+        );
+    }
     #[test]
     fn high_fps_wins_over_manual_preset_and_unknown_settings_are_preserved() {
         let dir = tempfile::tempdir().unwrap();
@@ -629,6 +872,7 @@ mod tests {
             ram_mb: 32768,
             admin: true,
             adb_enabled: true,
+            shared_settings: vec![],
         };
         let options = HostOptions {
             high_fps: true,
@@ -719,6 +963,7 @@ mod tests {
             ram_mb: 16384,
             admin: false,
             adb_enabled: true,
+            shared_settings: vec![],
         };
         let options = HostOptions {
             patch: true,
@@ -767,6 +1012,7 @@ mod tests {
             ram_mb: 32768,
             admin: false,
             adb_enabled: true,
+            shared_settings: vec![],
         };
         let plan = host_plan(&snapshot, "Pie64", &HostOptions::default()).unwrap();
         let Value::Bytes(after) = &plan.operations[0].after else {
@@ -805,6 +1051,7 @@ mod tests {
             ram_mb: 32768,
             admin: false,
             adb_enabled: true,
+            shared_settings: vec![],
         };
         let mut options = HostOptions::maximum();
         options.gpu = false;

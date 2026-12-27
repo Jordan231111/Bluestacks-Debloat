@@ -571,6 +571,7 @@ impl App {
         let mut next = None;
         let mut start = false;
         let mut stop = false;
+        let mut refresh = false;
         if let Some(s) = &self.snapshot {
             egui::Frame::group(ui.style())
                 .fill(Color32::from_rgb(25, 43, 49))
@@ -578,7 +579,7 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new(format!("BlueStacks {}  ·  {} found", s.installation.version, Self::instance_count(s.instances.len()))).color(ACCENT).strong());
                     ui.heading("Start with recommended cleanup");
-                    ui.label("Reduce ads, turn off usage statistics and stop automatic game downloads. You can change the selection before applying.");
+                    ui.label("Skip the Store on startup, reduce ads and usage reporting, and stop automatic game downloads. You can change the selection before applying.");
                     ui.horizontal_wrapped(|ui| {
                         if ui.add_enabled(!s.instances.is_empty(), egui::Button::new("Choose cleanup options").fill(Color32::from_rgb(35,100,91))).clicked() {
                             next = Some(Tab::Host);
@@ -587,8 +588,49 @@ impl App {
                     });
                 });
             ui.add_space(8.0);
-            ui.strong("Before you apply");
-            ui.label("Review shows what will change. Save your game first. Applying PC settings closes every BlueStacks window and creates a recovery copy.");
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Shared settings at last scan");
+                refresh = ui.small_button("Check again").clicked();
+            });
+            ui.label(RichText::new("BlueStacks can reset some switches at startup. Check again after a restart to see what changed.").small().color(MUTED));
+            for group in &s.shared_settings {
+                let on = group.enabled.len();
+                let total = group.disabled + on;
+                let (label, color) = if !group.unrecognized.is_empty() {
+                    (
+                        format!("{on} on, {} unknown", group.unrecognized.len()),
+                        Color32::from_rgb(244, 204, 128),
+                    )
+                } else if total == 0 {
+                    ("Unavailable".to_owned(), MUTED)
+                } else if on == 0 {
+                    ("Off".to_owned(), ACCENT)
+                } else if total == 1 {
+                    ("On".to_owned(), Color32::from_rgb(244, 204, 128))
+                } else {
+                    (
+                        format!("{on} of {total} switches on"),
+                        Color32::from_rgb(244, 204, 128),
+                    )
+                };
+                let title = format!("{}  ·  {label}", group.group);
+                if on == 0 && group.unrecognized.is_empty() {
+                    ui.colored_label(color, title);
+                } else {
+                    egui::CollapsingHeader::new(RichText::new(title).color(color))
+                        .id_salt(&group.group)
+                        .show(ui, |ui| {
+                            for key in &group.enabled {
+                                ui.monospace(key);
+                            }
+                            for key in &group.unrecognized {
+                                ui.label(format!("Unrecognized value in {key}"));
+                            }
+                        });
+                }
+            }
+            ui.add_space(6.0);
+            ui.label("Review shows what will change. Save your game before applying PC changes that close BlueStacks.");
             ui.label(
                 RichText::new("Basic cleanup works without root or Android Debug Bridge (ADB).")
                     .color(MUTED),
@@ -655,7 +697,9 @@ impl App {
         } else {
             ui.label("Check that BlueStacks 5 is installed, or enter your folders below.");
         }
-        if let Some(tab) = next {
+        if refresh {
+            self.scan(ctx);
+        } else if let Some(tab) = next {
             self.choose_tab(tab, ctx);
         } else if start && let Some(install) = self.install() {
             let name = self.instance.clone();
@@ -848,7 +892,7 @@ impl App {
             if !plan.operations.is_empty() {
                 if self.needs_adb_setup() {
                     ui.label("Enable local access for Android tools only. Your cleanup choices will stay separate.");
-                } else if plan.guest.is_none() {
+                } else if plan.requires_shutdown() {
                     ui.label("Save your game first. Apply closes all BlueStacks windows and saves a recovery copy.");
                 }
             }
@@ -892,6 +936,11 @@ impl App {
                         }
                         Target::RegistryTree { key, .. } => {
                             ui.monospace(key);
+                        }
+                        Target::ScheduledHelper { helper, .. } => {
+                            ui.monospace("BlueStacksHelper_nxt");
+                            ui.monospace(helper.display().to_string());
+                            ui.label("Enabled → Paused");
                         }
                         Target::Registry(reg) => {
                             ui.monospace(format!("{}\\{}", reg.key, reg.name));

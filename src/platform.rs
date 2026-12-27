@@ -53,6 +53,38 @@ pub fn absolute(path: &Path) -> Result<PathBuf> {
         .into())
 }
 
+/// Validate existing path components before using a pending recovery
+/// destination. Final creation can still be deferred until the move.
+pub(crate) fn check_plain_parents(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "Expected an absolute path without parent traversal"
+    );
+    for ancestor in path.ancestors().skip(1) {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => return check_plain_path(ancestor),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("No existing recovery parent directory")
+}
+
+pub(crate) fn check_plain_path(path: &Path) -> Result<()> {
+    for ancestor in path.ancestors() {
+        let meta = fs::symlink_metadata(ancestor)?;
+        ensure!(
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "Path contains a link or junction: {}",
+            ancestor.display()
+        );
+    }
+    Ok(())
+}
+
 pub fn within_directory(path: &Path, root: &Path) -> bool {
     if !path.is_absolute()
         || !root.is_absolute()
