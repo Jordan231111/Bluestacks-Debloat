@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Match BluestacksRoot v23.3's ten-file Android installation and boot timing. Recognize only the selected guest's new boot messages and recheck the Android identity after restart.
+- Reject missing disks, disks owned by another instance, changed attachments and invalid one-time machine backups. Clear temporary staging files on early failures.
+- Report incomplete root checks accurately, retry truncated ADB replies for idempotent commands and check the manager package after uninstall.
+
 ## 1.1.5 — 2026-12-26
 
 - Open the home screen on startup with Recommended cleanup. Add independent choices for Discord activity and automatic desktop shortcuts. Show the actual shared settings on Overview, including switches BlueStacks turns back on.

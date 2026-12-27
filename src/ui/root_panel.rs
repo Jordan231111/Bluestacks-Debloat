@@ -2,12 +2,7 @@ use super::*;
 impl App {
     pub(super) fn root_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Root BlueStacks");
-        let supported = self
-            .instance
-            .split('_')
-            .next()
-            .is_some_and(|s| ["Pie64", "Rvc64", "Tiramisu64"].contains(&s));
-        if !supported {
+        if !rooting::supports_instance(&self.instance) {
             ui.label("Choose an Android 9, 11 or 13 (64-bit) instance. Other versions can still use the debloat tools.");
             return;
         }

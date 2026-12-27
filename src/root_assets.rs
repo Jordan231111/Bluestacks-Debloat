@@ -38,7 +38,6 @@ pub const MAGISK_FILES: &[(&str, &str)] = &[
     ("assets/util_functions.sh", "util_functions.sh"),
     ("assets/boot_patch.sh", "boot_patch.sh"),
     ("assets/addon.d.sh", "addon.d.sh"),
-    ("assets/uninstaller.sh", "uninstaller.sh"),
 ];
 pub fn verify_payloads() -> Result<()> {
     for template in [
@@ -146,6 +145,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let assets = extract(&root.path().join("payload")).unwrap();
         assert!(assets.debugfs.is_file());
+        // The launcher calls Expand-BsrMagiskApk without -IncludeUninstaller.
+        assert_eq!(fs::read_dir(&assets.databin).unwrap().count(), 10);
+        assert!(!assets.databin.join("uninstaller.sh").exists());
         assert_eq!(
             platform::hash(&fs::read(&assets.bootstrap).unwrap()),
             BOOTSTRAP_HASH

@@ -196,7 +196,7 @@ impl Client {
         self.idempotent_shell("sleep 12; sync")?;
         self.verify_identity()
     }
-    pub fn reconnect_transport(&self) -> Result<()> {
+    pub(crate) fn verify_endpoint_owner(&self) -> Result<()> {
         let device_port = self
             .serial
             .rsplit_once(':')
@@ -215,8 +215,12 @@ impl Client {
                     .any(|p| p.pid == self.player_pid
                         && p.start_time == self.player_birth
                         && p.instance.as_deref() == Some(&self.guest.instance)),
-            "ADB listener ownership changed; refusing to reconnect to another player"
+            "ADB listener ownership changed; refusing to use another player"
         );
+        Ok(())
+    }
+    pub fn reconnect_transport(&self) -> Result<()> {
+        self.verify_endpoint_owner()?;
         if !self.owns_server() {
             self.restart_server()?;
         }
@@ -299,18 +303,28 @@ impl Client {
         }
         bail!("Magisk manager installation did not confirm completion: {last}")
     }
+    pub(crate) fn magisk_manager_installed(&self) -> Result<bool> {
+        let paths = self.idempotent_shell("pm path io.github.huskydg.magisk || true")?;
+        ensure!(
+            paths.lines().all(|line| line.starts_with("package:/")),
+            "Could not confirm the Magisk manager package state: {paths}"
+        );
+        Ok(!paths.is_empty())
+    }
     pub fn uninstall_magisk(&self) -> Result<()> {
+        if !self.magisk_manager_installed()? {
+            return Ok(());
+        }
         let mut last = String::new();
         for attempt in 0..4 {
-            let found = self.idempotent_shell("pm path io.github.huskydg.magisk || true")?;
-            if !found.contains("package:") {
-                return Ok(());
-            }
             match self.raw(&["uninstall", "io.github.huskydg.magisk"], true) {
                 Ok(bytes) => last = String::from_utf8_lossy(&bytes).into_owned(),
                 Err(error) => last = format!("{error:#}"),
             }
-            if last.lines().any(|line| line.trim() == "Success") {
+            // Android can report DELETE_FAILED_INTERNAL_ERROR even though the
+            // package disappeared. Read it back before repeating the operation.
+            self.verify_identity()?;
+            if !self.magisk_manager_installed()? {
                 return Ok(());
             }
             if attempt < 3 {
@@ -550,22 +564,33 @@ impl Client {
                     .collect::<String>()
             )
         })?;
-        let output = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
-        let (body, code) = output.rsplit_once("\n__BSD_EXIT__:").with_context(|| {
-            format!(
-                "ADB shell returned no completion status for {}",
-                cmd.lines()
-                    .next()
-                    .unwrap_or("command")
-                    .chars()
-                    .take(90)
-                    .collect::<String>()
-            )
-        })?;
+        Self::shell_reply(cmd, &bytes)
+    }
+    fn shell_reply(cmd: &str, bytes: &[u8]) -> Result<String> {
+        let output = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        // HD-Adb can close after printing the separator but before writing
+        // the exit code. Only a complete status acknowledges the command.
+        let (body, code) = output
+            .rsplit_once("\n__BSD_EXIT__:")
+            .and_then(|(body, status)| {
+                let code = status.strip_suffix('\n')?.parse::<u8>().ok()?;
+                Some((body, code))
+            })
+            .with_context(|| {
+                format!(
+                    "ADB shell returned no completion status for {}",
+                    cmd.lines()
+                        .next()
+                        .unwrap_or("command")
+                        .chars()
+                        .take(90)
+                        .collect::<String>()
+                )
+            })?;
         ensure!(
-            code.trim() == "0",
+            code == 0,
             "Android command failed ({}): {}",
-            code.trim(),
+            code,
             body.trim()
         );
         Ok(body.trim_end().into())
@@ -824,6 +849,25 @@ mod tests {
             assert!(parse_animations(bad).is_none(), "{bad}");
         }
     }
+    #[test]
+    fn partial_shell_status_is_a_transport_error_only() {
+        for truncated in [
+            "Disabled\n\n__BSD_EXIT__:",
+            "Disabled\n\n__BSD_EXIT__:0",
+            "Disabled\n\n__BSD_EXIT__:\n",
+            "Disabled\n\n__BSD_EXIT__:not-a-code\n",
+        ] {
+            let error = Client::shell_reply("getenforce", truncated.as_bytes()).unwrap_err();
+            assert!(transport_failure(&error));
+        }
+        let error = Client::shell_reply("false", b"device offline\n__BSD_EXIT__:1\n").unwrap_err();
+        assert!(!transport_failure(&error));
+        assert_eq!(
+            Client::shell_reply("getenforce", b"Disabled\r\n\r\n__BSD_EXIT__:0\r\n").unwrap(),
+            "Disabled"
+        );
+    }
+
     #[test]
     fn idempotent_write_recovers_when_the_acknowledgement_is_lost() {
         let mut state = 0;

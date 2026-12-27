@@ -49,6 +49,9 @@ fn main() {
     match command {
         "getprop sys.boot_completed" => println!("1"),
         "getprop ro.build.version.sdk" => println!("33"),
+        "printf BSD_READY" => println!("BSD_READY"),
+        "readlink /system/bin/su 2>/dev/null || true" | "pidof magiskd 2>/dev/null || true" => (),
+        "getenforce" => println!("Enforcing"),
         "sync" | "svc power shutdown" => (),
         "settings get secure android_id" => println!("{}", read("identity")),
         "pm list packages --user 0" => println!(

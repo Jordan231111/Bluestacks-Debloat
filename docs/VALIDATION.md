@@ -1,5 +1,24 @@
 # Validation record
 
+## Root workflow comparison — 2026-12-27
+
+Two fresh Android 13 instances on BlueStacks **5.22.297.1001** used the same settings and shared system disk. The comparison used [BluestacksRoot v23.3 at eefcc3e](https://github.com/Jordan231111/BluestacksRoot/tree/eefcc3e8c80672e9ac0a19a6c9544ecceb4d2ad2). The four embedded workflow scripts matched the source files after line-ending normalization. The three binary assets and four guest templates matched byte for byte. The local manager APK selected by the launcher also matched the embedded APK.
+
+The reference run invoked the companion's PowerShell stage functions directly with the shipped CMD as the payload source. This excluded its interactive menu and Defender setup. The native run used the release build with repair selected to run all stages. The shared system disk and player were restored to their initial hashes between fresh runs. Each time includes the tool's own backups and verification. Separate inventory checks are excluded.
+
+| Android 13 comparison | Rust | Companion Auto |
+|---|---:|---:|
+| Fresh guest, Rust first | 127.4 s | 151.3 s |
+| Reinstall after per-instance removal, companion first | 100.6 s | 120.9 s |
+
+These are individual wall-clock observations on one PC. The repeat runs reused the existing shared master and initialized Android data. The Rust repeat included the ADB corrections made after the first run. Guest boot and package manager timings vary.
+
+- The batch verifier accepted the Rust installation. Rust verified the batch installation after a cold boot. Both reported Kitsune 31.0 (31000), the Magisk link, no competing root binaries and no bootstrap matches. The player executable, ten Android data files and nine system files had identical hashes across implementations.
+- Repeating the normal Rust install on a working guest took 18.9 seconds and created no new recovery copy. Per-instance unroot and a separate negative check passed. Restoring that operation brought working root back after a cold boot. Full restore reproduced the starting shared player and master hashes.
+- Batch per-instance Undo reported `DELETE_FAILED_INTERNAL_ERROR`. After a restart the manager, daemon and Magisk link were absent. A separate native check received a partial ADB status. The follow-up build validates the actual package state and treats missing status digits as incomplete transport replies. The [rooting guide](ROOTING.md) documents intentional differences.
+- Both reinstalls reproduced all 19 hashes. Per-instance removal in the updated Rust build survived a restart, and an independent check found no manager, daemon or Magisk link. The companion-rooted peer still passed verification after its own cold start. Companion full restore then reproduced the starting master and player hashes, and the last guest booted with no manager, daemon or Magisk link. All five Rust recovery records passed their integrity audits.
+- The 156 automated tests include the new disk ownership, stale selection, boot log, ADB status and negative CLI verification cases. The live comparison covered Android 13 only. It did not exercise Android 9 or 11, custom APK selection or the launcher's Defender settings.
+
 ## 1.1.5 cleanup, performance and coverage — 2026-12-26
 
 The official Windows download and [BlueStacks 5.22 release notes](https://support.bluestacks.com/hc/en-us/articles/34359017537549-BlueStacks-5-22-Release-Notes) pointed to **5.22.297.1001**. The installer and updated player both passed Windows signature verification. The test used two fresh instances on that build, Android 7.1.1 (Nougat 32-bit) and Android 13.

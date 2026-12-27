@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -95,6 +96,22 @@ impl Drop for CompanionLock {
     }
 }
 
+// Get-BsrRootImage strips only a numeric clone suffix.
+fn master_name(instance: &str) -> &str {
+    match instance.rsplit_once('_') {
+        Some((base, suffix))
+            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => instance,
+    }
+}
+
+pub fn supports_instance(instance: &str) -> bool {
+    matches!(master_name(instance), "Pie64" | "Rvc64" | "Tiramisu64")
+}
+
 fn disk_from_xml(bstk: &Path, filename: &str) -> Result<PathBuf> {
     let text = fs::read_to_string(bstk)?;
     let machine = roxmltree::Document::parse(&text).context("Parse BlueStacks machine XML")?;
@@ -144,11 +161,13 @@ fn disk_from_xml(bstk: &Path, filename: &str) -> Result<PathBuf> {
     let mut sources = vec![bstk.to_owned()];
     // Clones may declare only their private Data.vhdx locally. Their attached
     // system UUID is registered in a master machine named by BstkGlobal.xml.
-    let global = bstk
-        .parent()
-        .and_then(Path::parent)
-        .context("Machine has no Engine folder")?
-        .join("Manager/BstkGlobal.xml");
+    let folder = bstk.parent().context("Machine has no instance folder")?;
+    let instance = folder
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Invalid instance folder")?;
+    let engine = platform::absolute(folder.parent().context("Machine has no Engine folder")?)?;
+    let global = engine.join("Manager/BstkGlobal.xml");
     if global.is_file() {
         let registry_text = fs::read_to_string(&global)?;
         let registry = roxmltree::Document::parse(&registry_text)
@@ -204,11 +223,26 @@ fn disk_from_xml(bstk: &Path, filename: &str) -> Result<PathBuf> {
             } else {
                 source.parent().context("Machine registry parent")?.join(p)
             };
-            if path.is_file() {
-                let path = platform::absolute(&path)?;
-                if !found.iter().any(|p| platform::same_path(p, &path)) {
-                    found.push(path);
-                }
+            // A declaration for an attached disk is binding. A missing image
+            // must never silently select another registration of its UUID.
+            ensure!(
+                path.is_file(),
+                "Registered disk is missing: {}",
+                path.display()
+            );
+            let path = platform::absolute(&path)?;
+            if platform::within_directory(&path, &engine) {
+                let owner = path.parent().context("Disk has no parent folder")?;
+                ensure!(
+                    platform::same_path(owner, &engine.join(instance))
+                        || filename == "Root.vhd"
+                            && platform::same_path(owner, &engine.join(master_name(instance))),
+                    "{filename} belongs to another instance: {}",
+                    path.display()
+                );
+            }
+            if !found.iter().any(|p| platform::same_path(p, &path)) {
+                found.push(path);
             }
         }
     }
@@ -223,14 +257,12 @@ pub fn info(install: &Installation, instance: &str) -> Result<RootInfo> {
     install.validate()?;
     ensure!(discovery::valid_instance(instance), "Invalid instance name");
     let config = Config::read(&install.conf())?;
+    let instances = discovery::instances(install, &config);
     ensure!(
-        discovery::instances(install, &config)
-            .iter()
-            .any(|i| i.name == instance),
+        instances.iter().any(|i| i.name == instance),
         "Instance is missing or has not been initialized"
     );
-    let base = instance.split('_').next().unwrap_or(instance);
-    let supported = ["Pie64", "Rvc64", "Tiramisu64"].contains(&base);
+    let supported = supports_instance(instance);
     let machine_file = install
         .data_dir
         .join("Engine")
@@ -245,7 +277,11 @@ pub fn info(install: &Installation, instance: &str) -> Result<RootInfo> {
     ));
     let master_file = master_file.is_file().then_some(master_file);
     let mut shared_instances = Vec::new();
-    for i in discovery::instances(install, &config) {
+    for i in instances {
+        if i.name == instance {
+            shared_instances.push(i.name);
+            continue;
+        }
         let b = install
             .data_dir
             .join("Engine")
@@ -308,7 +344,10 @@ fn set_conf(info: &RootInfo, root: bool) -> Result<()> {
             });
         }
     }
-    platform::atomic_write(&path, &c.edit(&edits, false)?)
+    if !edits.is_empty() {
+        platform::atomic_write(&path, &c.edit(&edits, false)?)?;
+    }
+    Ok(())
 }
 
 pub fn stop_players(install: &Installation, log: &mut impl FnMut(String)) -> Result<()> {
@@ -317,15 +356,58 @@ pub fn stop_players(install: &Installation, log: &mut impl FnMut(String)) -> Res
 fn stop_root(info: &RootInfo, log: &mut impl FnMut(String)) -> Result<()> {
     crate::shutdown::stop_for_root(&info.installation, &info.instance, log)
 }
+
+fn boot_phase(instance: &str) -> Result<regex::Regex> {
+    Ok(regex::Regex::new(&format!(
+        r"(?i)(?:^|\s){}\s+\[(StartingKernel|StartingAndroid|Ready|Stopping)\]",
+        regex::escape(instance)
+    ))?)
+}
+
+// Like Get-PlayerLogNew, ignore earlier boots and bound a noisy shared log.
+// A phase affects only the wait budget. Never use it to authorize ADB access.
+fn boot_signals(path: &Path, mark: u64, phase: &regex::Regex) -> std::io::Result<(bool, bool)> {
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = if len < mark { 0 } else { mark }.max(len.saturating_sub(1024 * 1024));
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(len - start).read_to_end(&mut bytes)?;
+    let mut alive = false;
+    for hit in phase.captures_iter(&String::from_utf8_lossy(&bytes)) {
+        alive = true;
+        if hit[1].eq_ignore_ascii_case("Ready") {
+            return Ok((true, true));
+        }
+    }
+    Ok((alive, false))
+}
+
+fn boot_limit(timeout: u64, alive: bool, ready_at: Option<u64>) -> u64 {
+    let limit = if alive {
+        timeout + 300
+    } else {
+        timeout.min(90)
+    };
+    ready_at.map_or(limit, |ready| limit.min(ready + 120))
+}
+
 pub fn boot(info: &RootInfo, log: &mut impl FnMut(String)) -> Result<Client> {
+    boot_and_wait(info, 300, log)
+}
+
+fn boot_and_wait(info: &RootInfo, timeout: u64, log: &mut impl FnMut(String)) -> Result<Client> {
     ensure!(
         Config::read(&info.installation.conf())?.get("bst.enable_adb_access") == Some("1"),
         "Local Android tools (ADB) are off. Enable them in Android apps before checking or removing root. Root this instance enables them during installation."
     );
-    if !discovery::processes(&info.installation)?
+    let player_log = info.installation.data_dir.join("Logs/Player.log");
+    let mark = player_log.metadata().map_or(0, |m| m.len());
+    let phase = boot_phase(&info.instance)?;
+    let mut saw_player = discovery::processes(&info.installation)?
         .iter()
-        .any(|p| p.instance.as_deref() == Some(&info.instance))
-    {
+        .any(|p| p.instance.as_deref() == Some(&info.instance));
+    if !saw_player {
         log(format!(
             "Starting {} and waiting for Android",
             info.instance
@@ -335,8 +417,9 @@ pub fn boot(info: &RootInfo, log: &mut impl FnMut(String)) -> Result<Client> {
     let start = Instant::now();
     let mut last = String::new();
     let mut reported = 0;
-    let mut saw_player = false;
-    while start.elapsed() < Duration::from_secs(if saw_player { 600 } else { 300 }) {
+    let mut ready_at = None;
+    let mut last_launch = 0;
+    while start.elapsed().as_secs() < boot_limit(timeout, saw_player, ready_at) {
         match Client::connect(&info.installation, &info.instance) {
             Ok(adb) => {
                 let mut stable = true;
@@ -350,17 +433,37 @@ pub fn boot(info: &RootInfo, log: &mut impl FnMut(String)) -> Result<Client> {
                     }
                 }
                 if stable {
+                    std::thread::sleep(Duration::from_secs(4));
+                    adb.verify_endpoint_owner()?;
+                    adb.verify_identity()?;
                     return Ok(adb);
                 }
+                last = "The Android connection did not stabilize".into();
             }
             Err(e) => last = format!("{e:#}"),
         }
         let elapsed = start.elapsed().as_secs();
-        saw_player |= discovery::processes(&info.installation)?
-            .iter()
-            .any(|p| p.instance.as_deref() == Some(&info.instance));
-        if !saw_player && elapsed >= 90 {
+        let processes = discovery::processes(&info.installation)?;
+        let (active, ready) = boot_signals(&player_log, mark, &phase).unwrap_or_default();
+        if ready {
+            ready_at.get_or_insert(elapsed);
+        }
+        saw_player |= active
+            || processes
+                .iter()
+                .any(|p| p.instance.as_deref() == Some(&info.instance));
+        if elapsed >= boot_limit(timeout, saw_player, ready_at) {
             break;
+        }
+        if !active
+            && elapsed >= last_launch + 45
+            && !processes
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case("HD-Player.exe"))
+        {
+            log(format!("Retrying launch of {}", info.instance));
+            discovery::launch(&info.installation, &info.instance)?;
+            last_launch = elapsed;
         }
         if elapsed >= reported + 15 {
             reported = elapsed;
@@ -369,7 +472,7 @@ pub fn boot(info: &RootInfo, log: &mut impl FnMut(String)) -> Result<Client> {
                 info.instance
             ));
         }
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(3));
     }
     bail!("{} did not become ready: {last}", info.instance)
 }
@@ -410,25 +513,43 @@ fn script(
 }
 
 pub fn verify(info: &RootInfo, log: &mut impl FnMut(String)) -> Result<Verification> {
+    let _companion = CompanionLock::take()?;
+    verify_locked(info, None, log)
+}
+
+fn verify_locked(
+    info: &RootInfo,
+    expected_identity: Option<&str>,
+    log: &mut impl FnMut(String),
+) -> Result<Verification> {
     let adb = boot(info, log)?;
+    ensure!(
+        expected_identity.is_none_or(|id| id == adb.guest.identity),
+        "Instance identity changed before root verification"
+    );
     let su_target = adb.idempotent_shell("readlink /system/bin/su 2>/dev/null || true")?;
     let daemon = adb.idempotent_shell("pidof magiskd 2>/dev/null || true")?;
     // Factory BlueStacks su can wait indefinitely for a host daemon. Query
     // Magisk's own indicators before asking for root, so stock checks stay fast.
-    let present = !daemon.trim().is_empty()
-        || ["magisk", "magisk32", "magisk64"].contains(&su_target.rsplit('/').next().unwrap_or(""));
+    let present = !daemon.trim().is_empty() || magisk_target(&su_target);
     let root = present && adb.idempotent_shell("su -c 'id -u' 2>&1 || true")?.trim() == "0";
     let selinux = adb.idempotent_shell("getenforce")?;
     if !root {
+        if expected_identity.is_some() {
+            ensure!(
+                !present && !adb.magisk_manager_installed()?,
+                "Magisk components are still present but root is unavailable"
+            );
+        }
         return Ok(Verification {
             instance: info.instance.clone(),
             root: false,
             magisk_version: String::new(),
             selinux,
-            su_target: String::new(),
+            su_target,
             competing_su: Vec::new(),
             bootstrap_traces: Vec::new(),
-            complete: true,
+            complete: false,
         });
     }
     let magisk_version = adb.idempotent_shell("su -c 'magisk -c'")?;
@@ -440,9 +561,8 @@ pub fn verify(info: &RootInfo, log: &mut impl FnMut(String)) -> Result<Verificat
     );
     let sweep = su(&adb, "su", &sweep)?;
     let bootstrap_traces = bootstrap_traces(&sweep)?;
-    let complete = competing_su.is_empty()
-        && bootstrap_traces.is_empty()
-        && ["magisk", "magisk32", "magisk64"].contains(&su_target.rsplit('/').next().unwrap_or(""));
+    let complete =
+        competing_su.is_empty() && bootstrap_traces.is_empty() && magisk_target(&su_target);
     Ok(Verification {
         instance: info.instance.clone(),
         root,
@@ -457,6 +577,12 @@ pub fn verify(info: &RootInfo, log: &mut impl FnMut(String)) -> Result<Verificat
 fn has_marker(output: &str, marker: &str) -> bool {
     output.lines().any(|line| line.trim() == marker)
 }
+fn magisk_target(target: &str) -> bool {
+    matches!(
+        target.trim().rsplit('/').next(),
+        Some("magisk" | "magisk32" | "magisk64")
+    )
+}
 fn competing_su(inventory: &str) -> Result<Vec<String>> {
     ensure!(
         has_marker(inventory, "BSR_SCAN_DONE"),
@@ -465,18 +591,15 @@ fn competing_su(inventory: &str) -> Result<Vec<String>> {
     Ok(inventory
         .lines()
         .filter_map(|line| {
-            let p: Vec<_> = line.trim().split('|').map(str::trim).collect();
-            if p.len() < 2 {
+            let mut fields = line.split('|').map(str::trim);
+            let path = fields.next()?;
+            let kind = fields.next()?;
+            if path.is_empty() {
                 return None;
             }
-            let valid = p.get(2).is_some_and(|p| {
-                ["magisk", "magisk32", "magisk64"].contains(&p.rsplit('/').next().unwrap_or(""))
-            });
-            if p[1] == "file" || p[1] == "link" && !valid {
-                Some(p[0].into())
-            } else {
-                None
-            }
+            (kind.eq_ignore_ascii_case("file")
+                || kind.eq_ignore_ascii_case("link") && !fields.next().is_some_and(magisk_target))
+            .then(|| path.into())
         })
         .collect())
 }
@@ -487,7 +610,10 @@ fn bootstrap_traces(sweep: &str) -> Result<Vec<String>> {
     );
     Ok(sweep
         .lines()
-        .filter_map(|s| s.strip_prefix("TRACE:").map(str::to_owned))
+        .filter_map(|s| {
+            s.split_once("TRACE:")
+                .map(|(_, path)| path.trim().to_owned())
+        })
         .collect())
 }
 fn readonly_machine(path: &Path) -> Result<()> {
@@ -515,7 +641,14 @@ fn readonly_machine(path: &Path) -> Result<()> {
     });
     if updated != raw {
         let backup = PathBuf::from(format!("{}.bak", path.display()));
-        if !backup.exists() {
+        if backup.try_exists()? {
+            let saved = backup.metadata()?;
+            ensure!(
+                saved.is_file() && saved.len() > 0,
+                "Invalid existing machine backup: {}",
+                backup.display()
+            );
+        } else {
             root_files::copy_file(path, &backup, &mut |_| {})?;
         }
         platform::atomic_write(path, updated.as_bytes())?;
@@ -529,6 +662,18 @@ fn prepare_journal(
     state: &Path,
     log: &mut impl FnMut(String),
 ) -> Result<(PathBuf, Journal)> {
+    // The desktop can keep a preview open while the manager changes a clone.
+    // Recheck both attachments after shutdown, before copying or writing disks.
+    ensure!(
+        platform::same_path(
+            &disk_from_xml(&info.machine_file, "Root.vhd")?,
+            &info.system_disk
+        ) && platform::same_path(
+            &disk_from_xml(&info.machine_file, "Data.vhdx")?,
+            &info.data_disk
+        ),
+        "The selected instance's disks changed. Refresh the installation and review it again."
+    );
     let id = format!(
         "{}-{}",
         chrono::Utc::now().format("%Y%m%d-%H%M%S"),
@@ -653,6 +798,24 @@ fn rollback(dir: &Path, j: &mut Journal, log: &mut impl FnMut(String)) -> Result
     Ok(())
 }
 
+// Reserve a new directory exclusively before taking ownership. Every exit,
+// including a failed extraction or backup, releases this run's staging files.
+struct RootWorkspace(PathBuf);
+impl RootWorkspace {
+    fn new(state: &Path) -> Result<Self> {
+        let parent = state.join("root-work");
+        fs::create_dir_all(&parent)?;
+        let path = parent.join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+impl Drop for RootWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub fn install(
     info: RootInfo,
     repair: bool,
@@ -671,7 +834,7 @@ pub fn install(
     if !repair && Config::read(&info.installation.conf())?.get("bst.enable_adb_access") == Some("1")
     {
         log("Checking whether this instance already has working Magisk root".into());
-        if let Ok(report) = verify(&info, &mut log)
+        if let Ok(report) = verify_locked(&info, None, &mut log)
             && report.root
             && report.complete
         {
@@ -679,7 +842,8 @@ pub fn install(
             return Ok(report);
         }
     }
-    root_assets::verify_payloads()?;
+    let work = RootWorkspace::new(state)?;
+    let assets = root_assets::extract(&work.0.join("payload"))?;
     stop_root(&info, &mut log)?;
     let mut disk = Disk::attach(&info.system_disk, true)?;
     let region = disk.ext4()?;
@@ -704,10 +868,6 @@ pub fn install(
         free as f64 / 1073741824.0
     );
     let (dir, mut journal) = prepare_journal(&info, "Root / repair", state, &mut log)?;
-    let work = state
-        .join("root-work")
-        .join(uuid::Uuid::new_v4().to_string());
-    let assets = root_assets::extract(&work)?;
     let result = (|| {
         stage(
             &dir,
@@ -828,7 +988,7 @@ pub fn install(
             "6 / 6 — Cold-boot and verify Magisk-only root",
             &mut log,
         )?;
-        let report = verify(&info, &mut log)?;
+        let report = verify_locked(&info, journal.identity.as_deref(), &mut log)?;
         ensure!(
             report.root && report.complete,
             "Magisk verification failed: {}",
@@ -853,14 +1013,7 @@ pub fn install(
             ));
         }
     }
-    // Only this freshly generated workspace is removed here; retention runs afterwards.
-    if work.parent() == Some(state.join("root-work").as_path())
-        && work
-            .file_name()
-            .is_some_and(|n| uuid::Uuid::parse_str(&n.to_string_lossy()).is_ok())
-    {
-        let _ = fs::remove_dir_all(&work);
-    }
+    drop(work);
     crate::backup_cleanup::finish_operation(state, &_lock, &dir, &mut log);
     result
 }
@@ -900,7 +1053,8 @@ pub fn unroot(info: RootInfo, state: &Path, mut log: impl FnMut(String)) -> Resu
             &mut log,
         )?;
         {
-            let adb = boot(&info, &mut log)?;
+            let adb = boot_and_wait(&info, 240, &mut log)?;
+            journal.identity = Some(adb.guest.identity.clone());
             remove_guest_root(&adb)?;
         }
         stop_root(&info, &mut log)?;
@@ -911,7 +1065,7 @@ pub fn unroot(info: RootInfo, state: &Path, mut log: impl FnMut(String)) -> Resu
             "Cold-boot and confirm root is removed",
             &mut log,
         )?;
-        let report = verify(&info, &mut log)?;
+        let report = verify_locked(&info, journal.identity.as_deref(), &mut log)?;
         ensure!(!report.root, "Root is still active after unrooting");
         journal.stage = "Complete".into();
         save(&dir, &journal)?;
@@ -956,7 +1110,7 @@ pub fn full_unroot(info: RootInfo, state: &Path, mut log: impl FnMut(String)) ->
             "Remove root from the selected Android instance",
             &mut log,
         )?;
-        let cleanup = boot(&info, &mut log).and_then(|adb| remove_guest_root(&adb));
+        let cleanup = boot_and_wait(&info, 240, &mut log).and_then(|adb| remove_guest_root(&adb));
         if let Err(error) = &cleanup {
             log(format!("Guest cleanup needs attention: {error:#}"));
         }
@@ -1068,6 +1222,56 @@ pub fn restore_backup(path: &Path, state: &Path, mut log: impl FnMut(String)) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_supported_masters_and_numbered_clones_can_install() {
+        for name in ["Pie64", "Rvc64_1", "Tiramisu64_14"] {
+            assert!(supports_instance(name));
+        }
+        for name in ["Nougat32", "Rvc64_", "Pie64_other", "Tiramisu64_5_6"] {
+            assert!(!supports_instance(name));
+        }
+    }
+
+    #[test]
+    fn boot_wait_uses_only_new_signals_for_the_exact_guest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Player.log");
+        let phase = boot_phase("Rvc64_1").unwrap();
+        let old = "previous Rvc64_1 [Ready]\r\n";
+        let mark = old.len() as u64;
+        let read = || boot_signals(&path, mark, &phase).unwrap();
+        fs::write(&path, format!("{old}peer Rvc64_10 [Ready]\n")).unwrap();
+        assert_eq!(read(), (false, false));
+        fs::write(&path, format!("{old}now Rvc64_1 [StartingAndroid]\n")).unwrap();
+        assert_eq!(read(), (true, false));
+        // A shorter rotated log is read from the beginning.
+        fs::write(&path, "now Rvc64_1 [Ready]\n").unwrap();
+        assert_eq!(read(), (true, true));
+        assert_eq!(boot_limit(300, false, None), 90);
+        assert_eq!(boot_limit(300, true, None), 600);
+        assert_eq!(boot_limit(240, true, None), 540);
+        assert_eq!(boot_limit(300, true, Some(45)), 165);
+        assert_eq!(boot_limit(240, true, Some(520)), 540);
+    }
+
+    #[test]
+    fn failed_staging_cleans_only_its_own_workspace() {
+        let state = tempfile::tempdir().unwrap();
+        let retained = RootWorkspace::new(state.path()).unwrap();
+        let failing = || -> Result<()> {
+            let other = RootWorkspace::new(state.path())?;
+            fs::write(other.0.join("partial"), b"partial")?;
+            bail!("simulated extraction failure")
+        };
+        assert!(failing().is_err());
+        let root = state.path().join("root-work");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert!(retained.0.is_dir());
+        drop(retained);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    }
+
     #[test]
     fn incomplete_inventory_or_sweep_never_confirms_clean_root() {
         assert!(competing_su("/system/bin/su|link|./magisk").is_err());
@@ -1087,6 +1291,14 @@ mod tests {
         assert_eq!(
             bootstrap_traces("TRACE:/data/adb/leftover\nSWEEPDONE\n").unwrap(),
             vec!["/data/adb/leftover"]
+        );
+        assert_eq!(
+            bootstrap_traces("  TRACE:/system/leftover\r\nSWEEPDONE\r\n").unwrap(),
+            vec!["/system/leftover"]
+        );
+        assert_eq!(
+            competing_su("/bin/su|LINK|Magisk\n/vendor/su|FILE|\n|file|\nBSR_SCAN_DONE").unwrap(),
+            vec!["/bin/su", "/vendor/su"]
         );
     }
 
@@ -1131,6 +1343,22 @@ mod tests {
             fs::read_to_string(install.conf()).unwrap(),
             "unrelated=keep\n"
         );
+    }
+
+    #[test]
+    fn finalization_refuses_invalid_one_time_machine_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clone.bstk");
+        let backup = dir.path().join("clone.bstk.bak");
+        let original = r#"<Machine><HardDisk location="Root.vhd" type="Normal"/></Machine>"#;
+        fs::write(&path, original).unwrap();
+        fs::write(&backup, []).unwrap();
+        assert!(readonly_machine(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        fs::remove_file(&backup).unwrap();
+        fs::create_dir(&backup).unwrap();
+        assert!(readonly_machine(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
     }
 
     #[test]
@@ -1185,6 +1413,66 @@ mod tests {
         fs::write(install.conf(), "bst.instance.Tiramisu64.display_name=\"Master\"\nbst.instance.Tiramisu64_14.display_name=\"Clone\"\n").unwrap();
         (temp, install, registry)
     }
+    #[test]
+    fn changed_clone_attachment_stops_before_any_recovery_files_are_created() {
+        let (temp, install, _) = registered_clone();
+        let preview = info(&install, "Tiramisu64_14").unwrap();
+        let machine = &preview.machine_file;
+        let replacement = machine.parent().unwrap().join("Root.vhd");
+        fs::write(&replacement, b"new system").unwrap();
+        let xml = fs::read_to_string(machine).unwrap()
+            .replace("11111111-1111-4111-8111-111111111111", "44444444-4444-4444-8444-444444444444")
+            .replace("<HardDisks>", r#"<HardDisks><HardDisk uuid="44444444-4444-4444-8444-444444444444" location="Root.vhd"/>"#);
+        fs::write(machine, xml).unwrap();
+        assert_ne!(
+            info(&install, "Tiramisu64_14").unwrap().system_disk,
+            preview.system_disk
+        );
+        let state = temp.path().join("state");
+        let error = prepare_journal(&preview, "Root / repair", &state, &mut |_| {}).unwrap_err();
+        assert!(error.to_string().contains("disks changed"));
+        assert!(!state.exists());
+    }
+
+    #[test]
+    fn attached_uuid_cannot_redirect_a_clone_to_another_instances_disk() {
+        let (_temp, install, _) = registered_clone();
+        let master = install.data_dir.join("Engine/Tiramisu64/Tiramisu64.bstk");
+        let clone = install
+            .data_dir
+            .join("Engine/Tiramisu64_14/Tiramisu64_14.bstk");
+        let peer = install.data_dir.join("Engine/Tiramisu64_15");
+        fs::create_dir(&peer).unwrap();
+        fs::write(peer.join("Root.vhd"), b"peer system").unwrap();
+        let xml = fs::read_to_string(&master).unwrap();
+        fs::write(
+            &master,
+            xml.replace("Root.vhd", "../Tiramisu64_15/Root.vhd"),
+        )
+        .unwrap();
+        assert!(info(&install, "Tiramisu64_14").is_err());
+        fs::write(master, xml).unwrap();
+        let xml = fs::read_to_string(&clone).unwrap();
+        fs::write(clone, xml.replace("Data.vhdx", "../Tiramisu64/Data.vhdx")).unwrap();
+        assert!(info(&install, "Tiramisu64_14").is_err());
+    }
+
+    #[test]
+    fn a_missing_declared_image_cannot_fall_back_to_a_registered_master() {
+        let (_temp, install, _) = registered_clone();
+        let clone = install
+            .data_dir
+            .join("Engine/Tiramisu64_14/Tiramisu64_14.bstk");
+        let xml = fs::read_to_string(&clone).unwrap().replace(
+            "<HardDisks>",
+            r#"<HardDisks><HardDisk uuid="11111111-1111-4111-8111-111111111111" location="Root.vhd"/>"#,
+        );
+        fs::write(&clone, &xml).unwrap();
+        assert!(info(&install, "Tiramisu64_14").is_err());
+        fs::write(clone, xml.replace("Root.vhd", "../Tiramisu64/Root.vhd")).unwrap();
+        assert!(info(&install, "Tiramisu64_14").is_ok());
+    }
+
     #[test]
     fn root_clone_resolves_the_attached_master_uuid_and_keeps_private_data() {
         let (_temp, install, _) = registered_clone();

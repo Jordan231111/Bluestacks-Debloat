@@ -30,8 +30,7 @@ fn fixture() -> tempfile::TempDir {
     t
 }
 
-#[test]
-fn android_queue_retains_state_and_refuses_restore_to_another_guest() {
+fn android_fixture() -> (tempfile::TempDir, u16) {
     let temp = fixture();
     let dir = temp.path();
     let player = dir.join("HD-Player.exe");
@@ -70,6 +69,13 @@ fn android_queue_retains_state_and_refuses_restore_to_another_guest() {
     ] {
         fs::write(dir.join(key), value).unwrap();
     }
+    (temp, port)
+}
+
+#[test]
+fn android_queue_retains_state_and_refuses_restore_to_another_guest() {
+    let (temp, port) = android_fixture();
+    let dir = temp.path();
     let args = [
         "--instance",
         "Pie64",
@@ -90,31 +96,7 @@ fn android_queue_retains_state_and_refuses_restore_to_another_guest() {
     assert_eq!(query(dir, &args)["changes"], 0);
 
     // An already-running player is preserved across package scans and restore.
-    struct Player(std::process::Child);
-    impl Drop for Player {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let mut running = Player(
-        Command::new(&player)
-            .args(["--instance", "Pie64"])
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !bluestacks_debloat::network::connections()
-        .unwrap()
-        .iter()
-        .any(|c| c.pid == running.0.id() && c.local_port == port)
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Fixture did not start"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    let mut running = running_player(dir, port);
     fs::write(dir.join("packages-only"), []).unwrap();
     let apps = query(dir, &["--instance", "Pie64", "packages"]);
     assert_eq!(apps.as_array().unwrap().len(), 1);
@@ -154,6 +136,64 @@ fn android_queue_retains_state_and_refuses_restore_to_another_guest() {
     assert!(report["backup"].is_null());
     run(dir, &["restore", plan["backup"].as_str().unwrap()], true);
     assert_eq!(fs::read_to_string(dir.join("package")).unwrap(), "0");
+}
+
+struct Player(std::process::Child);
+impl Drop for Player {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn running_player(dir: &Path, port: u16) -> Player {
+    let running = Player(
+        Command::new(dir.join("HD-Player.exe"))
+            .args(["--instance", "Pie64"])
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !bluestacks_debloat::network::connections()
+        .unwrap()
+        .iter()
+        .any(|c| c.pid == running.0.id() && c.local_port == port)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Fixture did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    running
+}
+
+#[test]
+fn unrooted_guest_cannot_report_a_completed_root_verification() {
+    let (temp, port) = android_fixture();
+    let dir = temp.path();
+    let guest = dir.join("Engine/Pie64");
+    fs::write(guest.join("Root.vhd"), b"system").unwrap();
+    fs::write(guest.join("Data.vhdx"), b"data").unwrap();
+    fs::write(
+        guest.join("Pie64.bstk"),
+        r#"<Machine>
+        <HardDisk uuid="11111111-1111-4111-8111-111111111111" location="Root.vhd"/>
+        <HardDisk uuid="22222222-2222-4222-8222-222222222222" location="Data.vhdx"/>
+        <Hardware><StorageControllers>
+            <Image uuid="11111111-1111-4111-8111-111111111111"/>
+            <Image uuid="22222222-2222-4222-8222-222222222222"/>
+        </StorageControllers></Hardware>
+    </Machine>"#,
+    )
+    .unwrap();
+    let mut running = running_player(dir, port);
+    let out = run(dir, &["--instance", "Pie64", "root", "verify"], false);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["instance"], "Pie64");
+    assert_eq!(report["root"], false);
+    assert_eq!(report["complete"], false);
+    assert!(running.0.try_wait().unwrap().is_none());
+    assert!(!dir.join("profile/BluestacksDebloat/root-backups").exists());
 }
 fn run(dir: &Path, args: &[&str], success: bool) -> Output {
     let out = Command::new(env!("CARGO_BIN_EXE_BluestacksDebloat"))

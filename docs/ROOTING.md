@@ -19,6 +19,19 @@ Save game progress and close other instances first. The workflow refuses another
 
 Host orchestration and disk access are Rust. No PowerShell or `.cmd` root engine is invoked. The exact guest init/shell templates and open-source helper binaries are embedded; they are extracted into a temporary workspace automatically. The original `BluestacksRoot` checkout is not needed by the compiled executable.
 
+## Comparing with blueStackRoot.cmd v23.3
+
+The companion's **Auto** sequence is **Prep → Data → Clean → Finalize → Verify**. The desktop shows six steps because it reports the two boots inside **Data** separately. For the closest comparison use **Reinstall and repair**. Normal installation first checks for a working Magisk installation when local ADB is enabled and can stop there.
+
+| Area | What to expect |
+|---|---|
+| Files | The normal APK extraction stages ten files. The optional uninstaller is excluded. The batch launcher can select an external APK. The Rust app uses its checked, bundled APK. |
+| Disk selection | Both reject a root disk assigned to a different instance under `Engine`. Rust also requires current disk attachments by UUID and checks them again after shutdown. It refuses a missing or ambiguous attachment. |
+| Startup | A launch with no signs of life gets 90 seconds. A slow guest gets up to 600 seconds for installation or 540 for removal. A fresh `[Ready]` for the selected guest limits the remaining ADB wait to two minutes. |
+| Verification | Both require working Magisk root, the expected link, a complete inventory and a clean helper scan. Rust also checks the guest identity after reboot and reports the Magisk version. Connection retries and file transfers use the native ADB client. |
+| Host settings | Rust keeps ADB local and leaves Windows Defender settings alone. The companion launcher can configure Defender exclusions. |
+| Failure and recovery | The companion reports the failed stage for manual recovery. Rust additionally journals the current operation and attempts rollback from those copies. Per-instance unroot in Rust also boots the guest again to check the result. |
+
 ## Shared disks and unroot
 
 Clones may use the same `Root.vhd`. The companion's gate script is preserved: Magisk starts only for an instance whose own `/data` contains the root flag. Rooting one instance does not create that flag in other instances.
