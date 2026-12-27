@@ -254,30 +254,29 @@ fn set_conf(info: &RootInfo, root: bool) -> Result<()> {
     let path = info.installation.conf();
     let c = Config::read(&path)?;
     let flag = if root { "1" } else { "0" };
-    let values = [
+    let mut values = vec![
         (
             format!("bst.instance.{}.enable_root_access", info.instance),
             flag,
         ),
         ("bst.feature.rooting".into(), flag),
-        ("bst.enable_adb_access".into(), "1"),
-        ("bst.enable_adb_remote_access".into(), "0"),
     ];
+    if root {
+        values.extend([
+            ("bst.enable_adb_access".into(), "1"),
+            ("bst.enable_adb_remote_access".into(), "0"),
+        ]);
+    }
     let mut edits = Vec::new();
     for (key, after) in values {
-        if let Some(before) = c.get(&key) {
-            if before != after {
-                edits.push(Edit {
-                    key,
-                    before: before.into(),
-                    after: after.into(),
-                });
-            }
-        } else {
-            ensure!(
-                key == "bst.enable_adb_remote_access",
-                "Required root configuration is missing: {key}"
-            );
+        if let Some(before) = c.get(&key)
+            && before != after
+        {
+            edits.push(Edit {
+                key,
+                before: before.into(),
+                after: after.into(),
+            });
         }
     }
     platform::atomic_write(&path, &c.edit(&edits, false)?)
@@ -286,7 +285,14 @@ fn set_conf(info: &RootInfo, root: bool) -> Result<()> {
 pub fn stop_players(install: &Installation, log: &mut impl FnMut(String)) -> Result<()> {
     crate::shutdown::stop(install, log)
 }
+fn stop_root(info: &RootInfo, log: &mut impl FnMut(String)) -> Result<()> {
+    crate::shutdown::stop_for_root(&info.installation, &info.instance, log)
+}
 pub fn boot(info: &RootInfo, log: &mut impl FnMut(String)) -> Result<Client> {
+    ensure!(
+        Config::read(&info.installation.conf())?.get("bst.enable_adb_access") == Some("1"),
+        "Local Android tools (ADB) are off. Enable them in Android apps before checking or removing root. Root this instance enables them during installation."
+    );
     if !discovery::processes(&info.installation)?
         .iter()
         .any(|p| p.instance.as_deref() == Some(&info.instance))
@@ -300,7 +306,8 @@ pub fn boot(info: &RootInfo, log: &mut impl FnMut(String)) -> Result<Client> {
     let start = Instant::now();
     let mut last = String::new();
     let mut reported = 0;
-    while start.elapsed() < Duration::from_secs(360) {
+    let mut saw_player = false;
+    while start.elapsed() < Duration::from_secs(if saw_player { 600 } else { 300 }) {
         match Client::connect(&info.installation, &info.instance) {
             Ok(adb) => {
                 let mut stable = true;
@@ -320,6 +327,12 @@ pub fn boot(info: &RootInfo, log: &mut impl FnMut(String)) -> Result<Client> {
             Err(e) => last = format!("{e:#}"),
         }
         let elapsed = start.elapsed().as_secs();
+        saw_player |= discovery::processes(&info.installation)?
+            .iter()
+            .any(|p| p.instance.as_deref() == Some(&info.instance));
+        if !saw_player && elapsed >= 90 {
+            break;
+        }
         if elapsed >= reported + 15 {
             reported = elapsed;
             log(format!(
@@ -390,37 +403,14 @@ pub fn verify(info: &RootInfo, log: &mut impl FnMut(String)) -> Result<Verificat
         });
     }
     let magisk_version = adb.idempotent_shell("su -c 'magisk -c'")?;
-    let inventory=adb.idempotent_shell("su -c 'for f in /system/bin/su /system/xbin/su /sbin/su /vendor/bin/su /odm/bin/su /system_ext/bin/su /product/bin/su /debug_ramdisk/su; do if [ -L \"$f\" ]; then echo \"$f|link|$(readlink \"$f\")\"; elif [ -e \"$f\" ]; then echo \"$f|file|\"; fi; done'")?;
-    let competing_su = inventory
-        .lines()
-        .filter_map(|line| {
-            let p: Vec<_> = line.split('|').collect();
-            if p.len() < 2 {
-                return None;
-            }
-            let valid = p.get(2).is_some_and(|p| {
-                ["magisk", "magisk32", "magisk64"].contains(&p.rsplit('/').next().unwrap_or(""))
-            });
-            if p[1] == "file" || !valid {
-                Some(p[0].into())
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
+    let inventory=adb.idempotent_shell("su -c 'for f in /system/bin/su /system/xbin/su /sbin/su /vendor/bin/su /odm/bin/su /system_ext/bin/su /product/bin/su /debug_ramdisk/su; do if [ -L \"$f\" ]; then echo \"$f|link|$(readlink \"$f\")\"; elif [ -e \"$f\" ]; then echo \"$f|file|\"; fi; done; echo BSR_SCAN_DONE'")?;
+    let competing_su = competing_su(&inventory)?;
     let sweep = format!(
         "BB=/data/adb/magisk/busybox; test -x \"$BB\" || exit 1; set -- /system /data/adb; [ ! -d /data/downloads ] || set -- \"$@\" /data/downloads; files=$(\"$BB\" find \"$@\" -type f -size 4968c) || exit 1; printf '%s\\n' \"$files\" | while IFS= read -r f; do [ -n \"$f\" ] || continue; h=$(\"$BB\" sha256sum \"$f\") || exit 1; case \"$h\" in {}*) echo \"TRACE:$f\";; esac; done || exit 1; echo SWEEPDONE",
         root_assets::BOOTSTRAP_HASH
     );
     let sweep = su(&adb, "su", &sweep)?;
-    ensure!(
-        sweep.lines().any(|s| s.trim() == "SWEEPDONE"),
-        "Bootstrap verification sweep did not finish"
-    );
-    let bootstrap_traces = sweep
-        .lines()
-        .filter_map(|s| s.strip_prefix("TRACE:").map(str::to_owned))
-        .collect::<Vec<_>>();
+    let bootstrap_traces = bootstrap_traces(&sweep)?;
     let complete = competing_su.is_empty()
         && bootstrap_traces.is_empty()
         && ["magisk", "magisk32", "magisk64"].contains(&su_target.rsplit('/').next().unwrap_or(""));
@@ -435,11 +425,47 @@ pub fn verify(info: &RootInfo, log: &mut impl FnMut(String)) -> Result<Verificat
         complete,
     })
 }
+fn has_marker(output: &str, marker: &str) -> bool {
+    output.lines().any(|line| line.trim() == marker)
+}
+fn competing_su(inventory: &str) -> Result<Vec<String>> {
+    ensure!(
+        has_marker(inventory, "BSR_SCAN_DONE"),
+        "Root verification inventory did not finish"
+    );
+    Ok(inventory
+        .lines()
+        .filter_map(|line| {
+            let p: Vec<_> = line.trim().split('|').map(str::trim).collect();
+            if p.len() < 2 {
+                return None;
+            }
+            let valid = p.get(2).is_some_and(|p| {
+                ["magisk", "magisk32", "magisk64"].contains(&p.rsplit('/').next().unwrap_or(""))
+            });
+            if p[1] == "file" || p[1] == "link" && !valid {
+                Some(p[0].into())
+            } else {
+                None
+            }
+        })
+        .collect())
+}
+fn bootstrap_traces(sweep: &str) -> Result<Vec<String>> {
+    ensure!(
+        has_marker(sweep, "SWEEPDONE"),
+        "Bootstrap verification sweep did not finish"
+    );
+    Ok(sweep
+        .lines()
+        .filter_map(|s| s.strip_prefix("TRACE:").map(str::to_owned))
+        .collect())
+}
 fn readonly_machine(path: &Path) -> Result<()> {
     let raw = fs::read_to_string(path)?;
     let tag = regex::Regex::new(r"(?s)<HardDisk\b[^>]*>")?;
     let loc = regex::Regex::new(r#"\blocation="([^"]+)""#)?;
-    let mode = regex::Regex::new(r#"\btype="Normal""#)?;
+    let mode = regex::Regex::new(r#"(?i)\btype="Normal""#)?;
     let updated = tag.replace_all(&raw, |c: &regex::Captures| {
         let text = &c[0];
         if loc.captures(text).is_some_and(|v| {
@@ -459,6 +485,10 @@ fn readonly_machine(path: &Path) -> Result<()> {
         }
     });
     if updated != raw {
+        let backup = PathBuf::from(format!("{}.bak", path.display()));
+        if !backup.exists() {
+            root_files::copy_file(path, &backup, &mut |_| {})?;
+        }
         platform::atomic_write(path, updated.as_bytes())?;
     }
     Ok(())
@@ -558,7 +588,7 @@ fn restore_config(backup: &Backup, instance: &str, all_instances: bool) -> Resul
     platform::atomic_write(&backup.source, &current.edit(&edits, false)?)
 }
 fn rollback(dir: &Path, j: &mut Journal, log: &mut impl FnMut(String)) -> Result<()> {
-    stop_players(&j.info.installation, log)?;
+    stop_root(&j.info, log)?;
     let mut failures = Vec::new();
     for b in j.backups.iter().rev() {
         let result = (|| {
@@ -607,6 +637,8 @@ pub fn install(
     );
     let _lock = platform::lock(state)?;
     let _companion = CompanionLock::take()?;
+    // Refuse running peers before either booting or editing shared files.
+    stop_root(&info, &mut log)?;
     if !repair && Config::read(&info.installation.conf())?.get("bst.enable_adb_access") == Some("1")
     {
         log("Checking whether this instance already has working Magisk root".into());
@@ -619,7 +651,7 @@ pub fn install(
         }
     }
     root_assets::verify_payloads()?;
-    stop_players(&info.installation, &mut log)?;
+    stop_root(&info, &mut log)?;
     let mut disk = Disk::attach(&info.system_disk, true)?;
     let region = disk.ext4()?;
     disk.detach()?;
@@ -654,18 +686,22 @@ pub fn install(
             "1 / 6 — Prepare the player and system disk",
             &mut log,
         )?;
-        let player = fs::read(info.installation.player())?;
-        let (patched, _) = patch::patched(&player)?;
-        if patched != player {
-            platform::atomic_write(&info.installation.player(), &patched)?;
-        }
         let factory = PathBuf::from(format!("{}.bsrbak", info.system_disk.display()));
         if !factory.exists() {
             root_files::copy_file(&info.system_disk, &factory, &mut log)?;
         }
-        let player_backup = PathBuf::from(format!("{}.bak", info.installation.player().display()));
-        if !player_backup.exists() {
-            platform::atomic_write(&player_backup, &player)?;
+        crate::virtual_disk::format(&factory).context("Invalid original system backup")?;
+        let player = fs::read(info.installation.player())?;
+        let (patched, _) = patch::companion_patched(&player)?;
+        if patched != player {
+            let player_backup =
+                PathBuf::from(format!("{}.bak", info.installation.player().display()));
+            if player_backup.exists() {
+                root_files::validate_player_backup(&info.installation.player(), &player_backup)?;
+            } else {
+                platform::atomic_write(&player_backup, &player)?;
+            }
+            platform::atomic_write(&info.installation.player(), &patched)?;
         }
         set_conf(&info, true)?;
         root_files::edit_system(
@@ -686,8 +722,12 @@ pub fn install(
             journal.identity = Some(adb.guest.identity.clone());
             save(&dir, &journal)?;
             let root = bootstrap(&adb)?;
+            log("Installing the Kitsune Mask manager (allow up to three minutes)".into());
             adb.install_apk(&assets.apk)?;
-            adb.idempotent_shell("mkdir -p /data/local/tmp/bsrmbin")?;
+            log("Populating this instance's Magisk files".into());
+            adb.idempotent_shell(
+                "rm -rf /data/local/tmp/bsrmbin; mkdir -p /data/local/tmp/bsrmbin",
+            )?;
             for (_, name) in root_assets::MAGISK_FILES {
                 adb.push_file(
                     &assets.databin.join(name),
@@ -696,12 +736,13 @@ pub fn install(
             }
             let output = script(&adb, &assets, "bsr_pop.sh", POPULATE, &root)?;
             ensure!(
-                output.contains("BSR_DATA_OK"),
+                has_marker(&output, "BSR_DATA_OK"),
                 "Magisk data population did not complete"
             );
             adb.idempotent_shell("rm -rf /data/local/tmp/bsrmbin; sync")?;
+            std::thread::sleep(Duration::from_secs(2));
         }
-        stop_players(&info.installation, &mut log)?;
+        stop_root(&info, &mut log)?;
         stage(
             &dir,
             &mut journal,
@@ -717,12 +758,13 @@ pub fn install(
             let root = bootstrap(&adb)?;
             let output = script(&adb, &assets, "bsr_policy.sh", POLICY, &root)?;
             ensure!(
-                output.contains("BSR_POLICY_OK"),
+                has_marker(&output, "BSR_POLICY_OK"),
                 "Magisk root policy could not be verified"
             );
             su(&adb, &root, "sync")?;
+            std::thread::sleep(Duration::from_secs(2));
         }
-        stop_players(&info.installation, &mut log)?;
+        stop_root(&info, &mut log)?;
         stage(
             &dir,
             &mut journal,
@@ -819,7 +861,7 @@ pub fn unroot(info: RootInfo, state: &Path, mut log: impl FnMut(String)) -> Resu
     ensure!(info.supported, "Unsupported Android version");
     let _lock = platform::lock(state)?;
     let _companion = CompanionLock::take()?;
-    stop_players(&info.installation, &mut log)?;
+    stop_root(&info, &mut log)?;
     let (dir, mut journal) = prepare_journal(&info, "Unroot this instance", state, &mut log)?;
     let result = (|| {
         stage(
@@ -830,15 +872,9 @@ pub fn unroot(info: RootInfo, state: &Path, mut log: impl FnMut(String)) -> Resu
         )?;
         {
             let adb = boot(&info, &mut log)?;
-            ensure!(
-                adb.idempotent_shell("su -c 'id -u'")?.trim() == "0",
-                "Working Magisk root is needed to verify removal. Repair root first if it is broken."
-            );
-            adb.idempotent_shell("su -c 'set -e; rm -f /data/adb/.bsr_root; rm -rf /data/adb/magisk /data/adb/magisk.db /data/adb/modules /data/adb/post-fs-data.d /data/adb/service.d; sync; echo BSR_UNROOT_OK'")?;
-            adb.uninstall_magisk()?;
-            adb.idempotent_shell("sync")?;
+            remove_guest_root(&adb)?;
         }
-        stop_players(&info.installation, &mut log)?;
+        stop_root(&info, &mut log)?;
         set_conf(&info, false)?;
         stage(
             &dir,
@@ -868,137 +904,87 @@ pub fn unroot(info: RootInfo, state: &Path, mut log: impl FnMut(String)) -> Resu
     result
 }
 
-pub fn full_unroot(install: Installation, state: &Path, mut log: impl FnMut(String)) -> Result<()> {
+/// Match BluestacksRoot Undo -Full: only this guest's data and shared master,
+/// plus the installation-wide player. Other Android masters are not restored.
+pub fn full_unroot(info: RootInfo, state: &Path, mut log: impl FnMut(String)) -> Result<()> {
     platform::require_admin()?;
+    ensure!(info.supported, "Unsupported Android version");
     let _lock = platform::lock(state)?;
     let _companion = CompanionLock::take()?;
-    let instances = discovery::instances(&install, &Config::read(&install.conf())?);
-    ensure!(!instances.is_empty(), "No instances found");
-    let infos = instances
-        .iter()
-        .map(|i| info(&install, &i.name))
-        .collect::<Result<Vec<_>>>()?;
-    ensure!(
-        infos.iter().all(|i| i.supported),
-        "Global system restore needs supported Android 9/11/13 instances only"
-    );
-    let player_backup = PathBuf::from(format!("{}.bak", install.player().display()));
-    ensure!(
-        player_backup.is_file(),
-        "The original HD-Player.exe.bak is required for a shared-system restore"
-    );
-    let mut masters = Vec::<(PathBuf, PathBuf)>::new();
-    for i in &infos {
-        if !masters
-            .iter()
-            .any(|(p, _)| platform::same_path(p, &i.system_disk))
-        {
-            let b = PathBuf::from(format!("{}.bsrbak", i.system_disk.display()));
-            ensure!(
-                b.is_file(),
-                "A complete original system backup is required for {}",
-                i.system_disk.display()
-            );
-            crate::virtual_disk::format(&b)?;
-            masters.push((i.system_disk.clone(), b));
-        }
-    }
-    // Restoring only one Android master then unpatching the shared player can
-    // strand the other rooted Android versions. Restore every master together.
-    stop_players(&install, &mut log)?;
+    let player_backup = PathBuf::from(format!("{}.bak", info.installation.player().display()));
+    root_files::validate_player_backup(&info.installation.player(), &player_backup)?;
+    let master_backup = PathBuf::from(format!("{}.bsrbak", info.system_disk.display()));
+    crate::virtual_disk::format(&master_backup)
+        .context("A complete original system backup is required")?;
+    stop_root(&info, &mut log)?;
     let (dir, mut journal) =
-        prepare_journal(&infos[0], "Restore all shared root files", state, &mut log)?;
-    for i in infos.iter().skip(1) {
-        for p in [&i.system_disk, &i.data_disk] {
-            if !journal
-                .backups
-                .iter()
-                .any(|b| platform::same_path(&b.source, p))
-            {
-                let n = journal.backups.len();
-                journal.backups.push(root_files::backup(
-                    p,
-                    &dir.join(format!("{n:02}.backup")),
-                    &mut log,
-                )?);
-                save(&dir, &journal)?;
-            }
-        }
-    }
+        prepare_journal(&info, "Restore selected shared root files", state, &mut log)?;
+    let mut host_restored = false;
     let result = (|| {
-        for i in &infos {
-            stage(
-                &dir,
-                &mut journal,
-                &format!("Remove per-instance root: {}", i.instance),
-                &mut log,
-            )?;
-            {
-                let adb = boot(i, &mut log)?;
-                let has = adb.idempotent_shell("su -c 'id -u' 2>&1 || true")?.trim() == "0";
-                if has {
-                    adb.idempotent_shell("su -c 'set -e; rm -f /data/adb/.bsr_root; rm -rf /data/adb/magisk /data/adb/magisk.db /data/adb/modules /data/adb/post-fs-data.d /data/adb/service.d; sync'")?;
-                }
-                adb.uninstall_magisk()?;
-                adb.idempotent_shell("sync")?;
-            }
-            stop_players(&install, &mut log)?;
-            set_conf(i, false)?;
-        }
         stage(
             &dir,
             &mut journal,
-            "Restore every shared system disk and the original player",
+            "Remove root from the selected Android instance",
             &mut log,
         )?;
-        for (p, b) in &masters {
-            root_files::copy_file(b, p, &mut log)?;
+        let cleanup = boot(&info, &mut log).and_then(|adb| remove_guest_root(&adb));
+        if let Err(error) = &cleanup {
+            log(format!("Guest cleanup needs attention: {error:#}"));
         }
-        root_files::copy_file(&player_backup, &install.player(), &mut log)?;
-        for i in &infos {
-            stage(
-                &dir,
-                &mut journal,
-                &format!("Verify restored Android: {}", i.instance),
-                &mut log,
-            )?;
-            {
-                let adb = boot(i, &mut log)?;
-                ensure!(
-                    adb.idempotent_shell("pidof magiskd 2>/dev/null || true")?
-                        .trim()
-                        .is_empty(),
-                    "Magisk is still running in {}",
-                    i.instance
-                );
-                ensure!(
-                    !adb.idempotent_shell("pm path io.github.huskydg.magisk || true")?
-                        .contains("package:"),
-                    "Magisk manager is still installed in {}",
-                    i.instance
-                );
-            }
-            stop_players(&install, &mut log)?;
-        }
+        stop_root(&info, &mut log)?;
+        set_conf(&info, false)?;
+        stage(
+            &dir,
+            &mut journal,
+            "Restore the selected master and shared player",
+            &mut log,
+        )?;
+        root_files::copy_file(&master_backup, &info.system_disk, &mut log)?;
+        root_files::copy_file(&player_backup, &info.installation.player(), &mut log)?;
+        host_restored = true;
+        cleanup.context("Host files were restored, but guest cleanup failed")?;
         journal.stage = "Complete".into();
         save(&dir, &journal)?;
         log(format!(
-            "Shared root files restored for {} instances. Recovery: {}",
-            infos.len(),
+            "Selected master and shared player restored. Other Android versions were not restored or verified. Recovery: {}",
             dir.display()
         ));
         Ok(())
     })();
-    if let Err(ref e) = result {
-        journal.error = Some(format!("{e:#}"));
+    if let Err(ref error) = result {
+        journal.error = Some(format!("{error:#}"));
+        if host_restored {
+            // Undo -Full is also the companion's escape from a partial install.
+            // Keep successfully restored host files if guest cleanup failed.
+            journal.stage = "Host restored; guest cleanup needs attention".into();
+        }
         let _ = save(&dir, &journal);
-        if let Err(e) = rollback(&dir, &mut journal, &mut log) {
-            log(format!("Recovery needs attention: {e:#}"));
+        if !host_restored && let Err(recovery) = rollback(&dir, &mut journal, &mut log) {
+            log(format!("Recovery needs attention: {recovery:#}"));
         }
     }
     crate::backup_cleanup::finish_operation(state, &_lock, &dir, &mut log);
     result
 }
+
+fn remove_guest_root(adb: &Client) -> Result<()> {
+    adb.verify_identity()?;
+    const REMOVE: &str = "set -e; rm -f /data/adb/.bsr_root; rm -rf /data/adb/magisk /data/adb/magisk.db /data/adb/modules /data/adb/post-fs-data.d /data/adb/service.d; sync; echo BSR_RM_OK";
+    let normal = su(adb, "su", REMOVE);
+    if !normal.as_ref().is_ok_and(|s| has_marker(s, "BSR_RM_OK")) {
+        let root = bootstrap(adb).context("Magisk and the preparation bootstrap could not remove the selected instance's root data")?;
+        let output = su(adb, &root, REMOVE)?;
+        ensure!(
+            has_marker(&output, "BSR_RM_OK"),
+            "Per-instance root cleanup did not confirm completion"
+        );
+    }
+    adb.uninstall_magisk()?;
+    adb.idempotent_shell("sync")?;
+    std::thread::sleep(Duration::from_secs(2));
+    Ok(())
+}
+
 pub fn backups(state: &Path) -> Result<Vec<RootBackupInfo>> {
     Ok(crate::backup_cleanup::list(state)?
         .into_iter()
@@ -1053,6 +1039,89 @@ pub fn restore_backup(path: &Path, state: &Path, mut log: impl FnMut(String)) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incomplete_inventory_or_sweep_never_confirms_clean_root() {
+        assert!(competing_su("/system/bin/su|link|./magisk").is_err());
+        assert!(competing_su("error BSR_SCAN_DONE").is_err());
+        assert!(bootstrap_traces("find failed").is_err());
+        assert!(bootstrap_traces("error SWEEPDONE").is_err());
+        assert!(
+            competing_su("/system/bin/su|link|./magisk\n/sbin/su|link|magisk64\nBSR_SCAN_DONE\n")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            competing_su("/system/xbin/su|file|\n/vendor/bin/su|link|other\nBSR_SCAN_DONE\n")
+                .unwrap(),
+            vec!["/system/xbin/su", "/vendor/bin/su"]
+        );
+        assert_eq!(
+            bootstrap_traces("TRACE:/data/adb/leftover\nSWEEPDONE\n").unwrap(),
+            vec!["/data/adb/leftover"]
+        );
+    }
+
+    #[test]
+    fn finalization_changes_root_flags_without_rewriting_adb_or_peer_flags() {
+        let (_temp, install, _) = registered_clone();
+        let info = info(&install, "Tiramisu64_14").unwrap();
+        let original = concat!(
+            "bst.instance.Tiramisu64_14.enable_root_access=1\n",
+            "bst.instance.Tiramisu64.enable_root_access=1\nbst.feature.rooting=1\n",
+            "bst.enable_adb_access=0\nbst.enable_adb_remote_access=1\n"
+        );
+        fs::write(install.conf(), original).unwrap();
+        set_conf(&info, false).unwrap();
+        let actual = Config::read(&install.conf()).unwrap();
+        assert_eq!(
+            actual.get("bst.instance.Tiramisu64_14.enable_root_access"),
+            Some("0")
+        );
+        assert_eq!(
+            actual.get("bst.instance.Tiramisu64.enable_root_access"),
+            Some("1")
+        );
+        assert_eq!(actual.get("bst.feature.rooting"), Some("0"));
+        assert_eq!(actual.get("bst.enable_adb_access"), Some("0"));
+        assert_eq!(actual.get("bst.enable_adb_remote_access"), Some("1"));
+        assert!(
+            boot(&info, &mut |_| {})
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("ADB) are off")
+        );
+        set_conf(&info, true).unwrap();
+        let actual = Config::read(&install.conf()).unwrap();
+        assert_eq!(actual.get("bst.enable_adb_access"), Some("1"));
+        assert_eq!(actual.get("bst.enable_adb_remote_access"), Some("0"));
+        // Set-ConfKeys in the companion modifies existing keys only.
+        fs::write(install.conf(), "unrelated=keep\n").unwrap();
+        set_conf(&info, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(install.conf()).unwrap(),
+            "unrelated=keep\n"
+        );
+    }
+
+    #[test]
+    fn finalize_preserves_data_disk_modes_and_saves_original_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clone.bstk");
+        let original = r#"<Machine><HardDisk location="Root.vhd" type="normal"/><HardDisk location="fastboot.vdi" type="Normal"/><HardDisk location="Data.vhdx" type="Normal"/></Machine>"#;
+        fs::write(&path, original).unwrap();
+        readonly_machine(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original
+                .replace(r#"type="normal""#, r#"type="Readonly""#)
+                .replacen(r#"type="Normal""#, r#"type="Readonly""#, 1)
+        );
+        let backup = PathBuf::from(format!("{}.bak", path.display()));
+        assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+        readonly_machine(&path).unwrap();
+        assert_eq!(fs::read_to_string(backup).unwrap(), original);
+    }
     fn registered_clone() -> (tempfile::TempDir, Installation, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let install = Installation {

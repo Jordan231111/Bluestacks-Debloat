@@ -6,7 +6,7 @@ use crate::{
     discovery::{self, Installation, Process},
     platform,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -266,6 +266,93 @@ pub fn stop(install: &Installation, log: &mut impl FnMut(String)) -> Result<()> 
     stop_with_cloud(install, &[], log)
 }
 
+/// The companion root workflow refuses running peers before shared disk edits.
+/// Ordinary debloat retains its existing installation-wide shutdown.
+pub(crate) fn stop_for_root(
+    install: &Installation,
+    instance: &str,
+    log: &mut impl FnMut(String),
+) -> Result<()> {
+    platform::require_admin()?;
+    let mut system = System::new()?;
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    let known = discovery::processes_in(install, &system, None);
+    let mut targets = Vec::new();
+    let service = install.install_dir.join("BstkSVC.exe");
+    for (pid, process) in system.processes() {
+        if has_exited(pid.as_u32()) {
+            continue;
+        }
+        if process.name().eq_ignore_ascii_case("HD-Player.exe") {
+            ensure!(
+                known.iter().any(|p| p.pid == pid.as_u32()
+                    && p.start_time > 0
+                    && p.start_time == process.start_time()
+                    && p.instance.as_deref() == Some(instance)),
+                "Another or unidentified BlueStacks player is running (PID {}). Close other instances before editing shared root files.",
+                pid.as_u32()
+            );
+            targets.push((*pid, process.start_time(), process.name().to_owned()));
+        } else if process.name().eq_ignore_ascii_case("BstkSVC.exe") {
+            let path = process
+                .exe()
+                .context("Cannot verify BstkSVC ownership. Close BlueStacks before retrying.")?;
+            if platform::same_path(path, &service) {
+                targets.push((*pid, process.start_time(), process.name().to_owned()));
+            }
+        }
+    }
+    ensure!(
+        targets
+            .iter()
+            .filter(|(_, _, name)| name.eq_ignore_ascii_case("HD-Player.exe"))
+            .count()
+            <= 1,
+        "More than one player claims this instance. Close BlueStacks before retrying."
+    );
+    // Validate every peer before stopping the first process.
+    targets.sort_by_key(|(_, _, name)| !name.eq_ignore_ascii_case("HD-Player.exe"));
+    for (pid, birth, name) in targets {
+        system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        let Some(current) = system.process(pid) else {
+            continue;
+        };
+        if has_exited(pid.as_u32()) {
+            continue;
+        }
+        ensure!(
+            birth > 0 && birth == current.start_time() && current.name() == name,
+            "Process identity changed for PID {}",
+            pid.as_u32()
+        );
+        log(format!(
+            "Closing {} (PID {}) for root maintenance",
+            name.to_string_lossy(),
+            pid.as_u32()
+        ));
+        ensure!(current.kill(), "Could not stop {}", name.to_string_lossy());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !has_exited(pid.as_u32()) {
+            ensure!(
+                Instant::now() < deadline,
+                "Timed out closing {}",
+                name.to_string_lossy()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    ensure!(
+        !system
+            .processes()
+            .iter()
+            .any(|(pid, p)| p.name().eq_ignore_ascii_case("HD-Player.exe")
+                && !has_exited(pid.as_u32())),
+        "A player started during shutdown. No offline root edit will be attempted."
+    );
+    Ok(())
+}
+
 pub fn stop_with_cloud(
     install: &Installation,
     cloud_paths: &[PathBuf],
@@ -457,6 +544,53 @@ mod tests {
         process.path = Some(PathBuf::from(r"C:\Other\HD-Player.exe"));
         assert!(!may_stop(&process, &roots));
     }
+    #[test]
+    fn root_shutdown_refuses_an_unidentified_player_without_stopping_it() {
+        use std::{
+            fs,
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+        };
+        if !platform::is_admin() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("HD-Player.exe");
+        fs::copy(
+            PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("System32/cmd.exe"),
+            &executable,
+        )
+        .unwrap();
+        let mut player = Command::new(&executable)
+            .args(["/d", "/q", "/k"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()
+            .unwrap();
+        let install = Installation {
+            install_dir: temp.path().into(),
+            data_dir: temp.path().into(),
+            version: "test".into(),
+            source: "test".into(),
+        };
+        let result = stop_for_root(&install, "Tiramisu64_1", &mut |_| {});
+        let alive = player.try_wait().unwrap().is_none();
+        let _ = player.kill();
+        let _ = player.wait();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Another or unidentified")
+        );
+        assert!(
+            alive,
+            "Refusing shared disk edits must preserve the other player"
+        );
+    }
+
     #[test]
     fn shutdown_stops_owned_service_and_adb_helpers_and_preserves_a_sibling() {
         use std::{

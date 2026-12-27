@@ -10,7 +10,7 @@ Slow discovery, hashing, ADB and changes run on a worker thread. The UI streams 
 
 `discovery` → `engine` → reviewable `Plan` → `transaction` journal → mutation → read-back verification.
 
-Host apply/restore and root operations share `shutdown`, ported from the companion's `Kill-BlueStacks` flow. It checks executable paths and process birth times, handles BstkSVC/ADB/manager/cloud helpers, stops matching Windows application services through the service manager, and verifies closure. Cloud directory fingerprints are captured after shutdown so runtime log/database changes do not invalidate a removal preview. Kernel driver startup configuration is preserved.
+Host apply/restore uses the installation-wide shutdown flow for players, managers, ADB and cloud helpers. Root operations use the companion's narrower `Stop-BlueStacksForOfflineEdit` behavior. They first refuse another or unidentified player, then stop the selected player followed by its verified BstkSVC helper. Both paths check process identity and verify closure. Cloud directory fingerprints are captured after shutdown so runtime log/database changes do not invalidate a removal preview. Kernel driver startup configuration is preserved.
 
 The embedded manifest requests administrator privileges on launch. Atomic file replacement temporarily clears read-only protection, restores original file attributes on success or failure, and retains destination DACLs and alternate streams through `ReplaceFileW`. Sharing conflicts have a bounded retry; access permissions are not broadened.
 

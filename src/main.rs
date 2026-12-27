@@ -261,7 +261,14 @@ fn run_cli() -> Result<()> {
             let info = rooting::info(&install, selected()?)?;
             match action {
                 RootAction::Inspect => json(&info)?,
-                RootAction::Verify => json(&rooting::verify(&info, &mut |s| eprintln!("{s}"))?)?,
+                RootAction::Verify => {
+                    let report = rooting::verify(&info, &mut |s| eprintln!("{s}"))?;
+                    json(&report)?;
+                    anyhow::ensure!(
+                        report.root && report.complete,
+                        "Magisk root verification failed or was incomplete"
+                    );
+                }
                 RootAction::Install if apply => {
                     json(&rooting::install(info, repair, &root, |s| {
                         eprintln!("{s}")
@@ -269,7 +276,7 @@ fn run_cli() -> Result<()> {
                 }
                 RootAction::Unroot if apply => rooting::unroot(info, &root, |s| eprintln!("{s}"))?,
                 RootAction::FullUnroot if apply => {
-                    rooting::full_unroot(install, &root, |s| eprintln!("{s}"))?
+                    rooting::full_unroot(info, &root, |s| eprintln!("{s}"))?
                 }
                 _ => {
                     json(&info)?;

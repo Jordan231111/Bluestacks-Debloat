@@ -260,7 +260,7 @@ impl Client {
         );
         let path = source.to_string_lossy();
         let expected = crate::root_files::hash_file(source)?;
-        for attempt in 0..3 {
+        for attempt in 0..4 {
             let result = self.raw(&["push", &path, target], true);
             if result.is_ok()
                 && self
@@ -269,7 +269,7 @@ impl Client {
             {
                 return Ok(());
             }
-            if attempt < 2 {
+            if attempt < 3 {
                 self.reconnect_transport()?;
             }
         }
@@ -278,7 +278,7 @@ impl Client {
     pub fn install_apk(&self, source: &Path) -> Result<()> {
         let path = source.to_string_lossy();
         let mut last = String::new();
-        for attempt in 0..3 {
+        for attempt in 0..4 {
             match self.raw(&["install", "-r", &path], true) {
                 Ok(bytes) => {
                     last = String::from_utf8_lossy(&bytes).into_owned();
@@ -292,7 +292,7 @@ impl Client {
                 }
                 Err(error) => last = format!("{error:#}"),
             }
-            if attempt < 2 {
+            if attempt < 3 {
                 self.reconnect_transport()?;
                 std::thread::sleep(Duration::from_millis(300));
             }
@@ -300,16 +300,24 @@ impl Client {
         bail!("Magisk manager installation did not confirm completion: {last}")
     }
     pub fn uninstall_magisk(&self) -> Result<()> {
-        let found = self.idempotent_shell("pm path io.github.huskydg.magisk || true")?;
-        if found.contains("package:") {
-            let bytes = self.raw(&["uninstall", "io.github.huskydg.magisk"], true)?;
-            let output = String::from_utf8_lossy(&bytes);
-            ensure!(
-                output.lines().any(|line| line.trim() == "Success"),
-                "Magisk manager uninstall failed: {output}"
-            );
+        let mut last = String::new();
+        for attempt in 0..4 {
+            let found = self.idempotent_shell("pm path io.github.huskydg.magisk || true")?;
+            if !found.contains("package:") {
+                return Ok(());
+            }
+            match self.raw(&["uninstall", "io.github.huskydg.magisk"], true) {
+                Ok(bytes) => last = String::from_utf8_lossy(&bytes).into_owned(),
+                Err(error) => last = format!("{error:#}"),
+            }
+            if last.lines().any(|line| line.trim() == "Success") {
+                return Ok(());
+            }
+            if attempt < 3 {
+                self.reconnect_transport()?;
+            }
         }
-        Ok(())
+        bail!("Magisk manager uninstall did not confirm completion: {last}")
     }
     pub fn root(&self, script: &str) -> Result<String> {
         self.shell(&format!("su -c {}", quote(script)))
@@ -522,7 +530,9 @@ impl Client {
             .first()
             .is_some_and(|s| ["install", "uninstall", "push"].contains(s))
         {
-            platform::run_merged(&self.install.adb(), &cmd, Duration::from_secs(45))
+            // Root payload pushes and package installation use the companion's
+            // 180-second budget, including the first boot's package setup.
+            platform::run_merged(&self.install.adb(), &cmd, Duration::from_secs(180))
         } else {
             platform::run(&self.install.adb(), &cmd, Duration::from_secs(25))
         }

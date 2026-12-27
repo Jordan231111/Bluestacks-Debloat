@@ -1,5 +1,21 @@
 # Validation record
 
+## 1.1.4 rooting alignment — 2026-12-26
+
+Compared the native root stages with BluestacksRoot v23.3 at `eefcc3e8c80672e9ac0a19a6c9544ecceb4d2ad2`. All existing embedded payloads and guest templates matched. The companion's patch and the native patch produced identical player bytes on the installed build.
+
+Live checks used a fresh Android 13 guest on BlueStacks **5.22.166.1003**. Android 9 and 11 were unavailable for this run.
+
+- Completed preparation, manager installation, data population, initialization, bootstrap cleanup, finalization and verification. Kitsune reported `31.0-kitsune` (31000), UID 0 and `su` linked to Magisk, with empty competing-root and bootstrap inventories. Emulator root flags were off. The manager screen showed Installed behind its first-launch notification request, which was left unanswered.
+- The initial 45-second installer budget timed out and the journal restored the prior files. Using the companion's 180-second transfer budget completed installation. Both a further cold start and the already-installed check passed without creating another recovery copy.
+- A planted copy of the exact bootstrap binary caused verification to fail. Verification passed again after removal. A root request targeting another instance preserved the running player's PID and start time and created no root journal.
+- Per-instance unroot removed Magisk and survived a cold start. The CLI returned nonzero for the resulting no-root verification.
+- Deliberately stopped after system preparation, with no manager or Magisk data installed. Full unroot recovered the selected shared master and player. Their hashes matched the initial baseline. The Nougat master and both original instances' data disks also matched their initial hashes.
+- An attempt to restore the oldest operation first was refused. Restoring all three root operations in reverse order succeeded, and every recovery file passed its integrity audit. The original test disk and machine files matched their saved hashes. Root and ADB settings returned to their original values.
+- Checked the updated root page and full-restore scope in the native UI. Removed the disposable guest after verification. The existing application recovery profile and companion repository were preserved.
+
+The native app retains its per-operation recovery journals, explicit instance selection and private ADB ownership. The companion's Windows launcher and Defender setup are outside this root-stage alignment. This run does not establish power-loss recovery or compatibility with every BlueStacks build.
+
 ## 1.1.3 desktop and Android checks — 2026-12-26
 
 Windows x64, BlueStacks **5.22.166.1003** alongside BlueStacks Desktop **16.0.4.1016**. Two fresh guests were used, Nougat 32-bit and Android 13. Test sessions stored recovery data separately from the normal profile.

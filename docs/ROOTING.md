@@ -2,7 +2,7 @@
 
 Select **Android 9 / Pie64**, **Android 11 / Rvc64**, or **Android 13 / Tiramisu64**, open **Root BlueStacks**, and click **Root this instance** as administrator. Existing working Magisk root is detected. The repair option deliberately runs the full installation again.
 
-Save game progress first. The workflow closes the installation's player/manager/VM helper processes, restarts the selected instance several times and creates recovery copies. CPU and RAM settings are preserved. The bundled APK, bootstrap and filesystem tools are checked against the current companion distribution's SHA-256 values before use.
+Save game progress and close other instances first. The workflow refuses another running player, stops only the selected player and its verified BstkSVC helper, then restarts the selected instance through the installation stages. Recovery copies are created before changes. CPU and RAM settings are preserved. The bundled APK, bootstrap and filesystem tools are checked against the current companion distribution's SHA-256 values before use.
 
 ## Native workflow
 
@@ -23,9 +23,11 @@ Host orchestration and disk access are Rust. No PowerShell or `.cmd` root engine
 
 Clones may use the same `Root.vhd`. The companion's gate script is preserved: Magisk starts only for an instance whose own `/data` contains the root flag. Rooting one instance does not create that flag in other instances.
 
-**Unroot this instance** removes its Magisk flag, framework data/modules and manager, then reboots and checks the result. Other instances retain their root. This also removes root-dependent debloat filtering in the selected instance.
+**Unroot this instance** removes its Magisk flag, framework data/modules and manager, then reboots and checks the result. A partial preparation can use the same bootstrap fallback as BluestacksRoot. If installation stopped after Prep, use full restore to remove the temporary files on the shared master. Per-instance unroot leaves that master intact so other instances retain their root. This also removes root-dependent debloat filtering in the selected instance.
 
-**Restore all original shared root files** is an advanced operation affecting every installed Android version. It requires the original player backup and a system backup for every unique master. It removes per-instance Magisk data, restores every master together, restores the player and verifies the restored instances. Restoring one master while unpatching a player shared with other modified masters is avoided.
+**Restore this master and shared player** matches BluestacksRoot’s `Undo -Full`. It cleans the selected guest, restores that guest’s shared system disk from `Root.vhd.bsrbak` and restores `HD-Player.exe.bak`. The player backup must match the installed size and version. All guests using this master lose root. Other Android masters remain unchanged and may stop booting if they still need the modified player. Use per-instance unroot to keep rooted peers working.
+
+Full restore also attempts the host restoration if guest cleanup fails, then reports the unfinished cleanup. It does not claim that other Android versions are restored or verified.
 
 ## Recovery
 
@@ -50,6 +52,6 @@ Failed root operations attempt recovery automatically. A failure before committi
 .\BluestacksDebloat.exe root-restore 'C:\Users\YOU\AppData\Local\BluestacksDebloat\root-backups\OPERATION'
 ```
 
-Root/install/unroot commands without `--apply` show information only. Verification can start the selected instance. In PowerShell automation, pipe GUI-subsystem executable output to `Out-String` or use `Start-Process -Wait -PassThru` when waiting for its exit code.
+Root/install/unroot commands without `--apply` show information only. Verification can start the selected instance and returns a nonzero exit code if Magisk root is absent or verification is incomplete. In PowerShell automation, pipe GUI-subsystem executable output to `Out-String` or use `Start-Process -Wait -PassThru` when waiting for its exit code.
 
-The corresponding component sources and checksums are described in [payload provenance](../assets/root/NOTICE.md). The implementation follows the companion's current supported Magisk workflow rather than its archived legacy rooting scripts.
+The corresponding component sources and checksums are described in [payload provenance](../assets/root/NOTICE.md). The native sequence is aligned with `tools/bsr_magisk.ps1` and `tools/bsr_engine.ps1` at BluestacksRoot commit `eefcc3e` (v23.3). Bundled payloads, guest templates, file modes and the per-instance gate match that source. The desktop app retains its per-operation disk journals, automatic recovery from those snapshots and private ADB server ownership. Its preparation enables local ADB with remote access off.

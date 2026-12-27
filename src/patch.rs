@@ -1,5 +1,6 @@
 //! Conservative port of BluestacksRoot/tools/bsr_engine.ps1's primary-anchor
-//! detector. No broad fallback, forced match, or hard-coded offset is accepted.
+//! detector. Rooting also uses the companion's named fallback anchors. The manual
+//! patch stays primary-only. Neither path accepts forced matches or fixed offsets.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -66,6 +67,10 @@ fn sections(b: &[u8]) -> Result<Vec<Section>> {
 }
 
 pub fn inspect(b: &[u8]) -> Result<PatchReport> {
+    inspect_integrity(b, false)
+}
+
+fn inspect_integrity(b: &[u8], fallback: bool) -> Result<PatchReport> {
     let sections = sections(b)?;
     let text: Vec<_> = sections.iter().filter(|s| s.text).collect();
     ensure!(text.len() == 1, "Expected one .text section");
@@ -88,10 +93,43 @@ pub fn inspect(b: &[u8]) -> Result<PatchReport> {
             }
         }
     }
+    let mut result = integrity_sites(b, text, &anchors, 0xe0)?;
+    if fallback && result.offsets.is_empty() && result.already_patched == 0 {
+        // The companion uses these anchors only if no primary site matched.
+        for needle in [
+            b"plrDiskCheckThreadEntry\0".as_slice(),
+            b"Shutting down: disk file have been illegally tampered with!\0",
+            b"Failed to verify the file\0",
+            b"In warmup mode: Stopping player.\0",
+        ] {
+            for (offset, _) in b
+                .windows(needle.len())
+                .enumerate()
+                .filter(|(_, w)| *w == needle)
+            {
+                if let Some(section) = sections
+                    .iter()
+                    .find(|s| offset >= s.raw && offset + needle.len() <= s.raw + s.size)
+                {
+                    anchors.insert(section.rva as i64 + (offset - section.raw) as i64);
+                }
+            }
+        }
+        result = integrity_sites(b, text, &anchors, 0x700)?;
+    }
     ensure!(
-        !anchors.is_empty(),
-        "No primary integrity anchors; this build cannot be patched safely"
+        (1..=8).contains(&(result.offsets.len() + result.already_patched)),
+        "No validated integrity patch sites (or too many matches)"
     );
+    Ok(result)
+}
+
+fn integrity_sites(
+    b: &[u8],
+    text: &Section,
+    anchors: &BTreeSet<i64>,
+    window: usize,
+) -> Result<PatchReport> {
     let mut offsets = Vec::new();
     let mut already_patched = 0;
     for t in text.raw + 5..(text.raw + text.size).saturating_sub(3) {
@@ -114,8 +152,8 @@ pub fn inspect(b: &[u8]) -> Result<PatchReport> {
                 continue;
             }
         }
-        let lo = text.raw.max(t.saturating_sub(0xe0));
-        let hi = (text.raw + text.size - 7).min(t + 0xe0);
+        let lo = text.raw.max(t.saturating_sub(window));
+        let hi = (text.raw + text.size - 7).min(t + window);
         let matched = (lo..hi).any(|p| {
             matches!(b[p], 0x48 | 0x4c) && b[p + 1] == 0x8d && b[p + 2] & 0xc7 == 0x05 && {
                 let dest = text.rva as i64
@@ -132,18 +170,19 @@ pub fn inspect(b: &[u8]) -> Result<PatchReport> {
             }
         }
     }
-    ensure!(
-        (1..=8).contains(&(offsets.len() + already_patched)),
-        "No unambiguous primary-anchor patch sites (or too many matches)"
-    );
     Ok(PatchReport {
         offsets,
         already_patched,
         sha256: crate::platform::hash(b),
     })
 }
+pub(crate) fn companion_patched(b: &[u8]) -> Result<(Vec<u8>, PatchReport)> {
+    apply_integrity(b, inspect_integrity(b, true)?)
+}
 pub fn patched(b: &[u8]) -> Result<(Vec<u8>, PatchReport)> {
-    let report = inspect(b)?;
+    apply_integrity(b, inspect(b)?)
+}
+fn apply_integrity(b: &[u8], report: PatchReport) -> Result<(Vec<u8>, PatchReport)> {
     let mut out = b.to_vec();
     for &offset in &report.offsets {
         out[offset..offset + 2].copy_from_slice(&[0x90, 0x90]);
@@ -346,6 +385,23 @@ mod tests {
         assert_eq!(out, again);
         assert!(report.offsets.is_empty());
         assert_eq!(report.already_patched, 1);
+    }
+    #[test]
+    fn root_workflow_uses_companion_fallback_only_when_primary_does_not_match() {
+        let mut b = fixture();
+        b[0x500..0x540].fill(0);
+        let anchor = b"plrDiskCheckThreadEntry\0";
+        b[0x500..0x500 + anchor.len()].copy_from_slice(anchor);
+        assert!(
+            patched(&b).is_err(),
+            "Manual patch keeps its primary-only behavior"
+        );
+        let (after, report) = companion_patched(&b).unwrap();
+        assert_eq!(report.offsets, vec![0x287]);
+        assert_eq!(b.iter().zip(&after).filter(|(a, b)| a != b).count(), 2);
+        assert_eq!(companion_patched(&after).unwrap().0, after);
+        b[0x2a3..0x2a7].copy_from_slice(&0i32.to_le_bytes());
+        assert!(companion_patched(&b).is_err());
     }
     #[test]
     fn rejects_a_nearby_string_without_a_valid_reference() {

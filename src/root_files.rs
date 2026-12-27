@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -139,6 +139,71 @@ pub fn restore(b: &Backup, log: &mut impl FnMut(String)) -> Result<()> {
         "Restored file hash differs"
     );
     Ok(())
+}
+
+/// Match the companion's size, PE-header and installed-version checks before
+/// accepting HD-Player.exe.bak, which may have survived a BlueStacks update.
+pub(crate) fn validate_player_backup(player: &Path, backup: &Path) -> Result<()> {
+    let current = fs::metadata(player)?;
+    let saved = fs::metadata(backup)?;
+    ensure!(
+        saved.is_file() && saved.len() >= 512 && saved.len() == current.len(),
+        "Player backup size does not match the installed player"
+    );
+    let mut file = File::open(backup)?;
+    let mut header = [0; 64];
+    file.read_exact(&mut header)?;
+    ensure!(header.starts_with(b"MZ"), "Invalid player backup header");
+    let offset = u32::from_le_bytes(header[60..64].try_into()?) as u64;
+    ensure!(
+        offset >= 64 && offset <= saved.len() - 24,
+        "Invalid player backup offset"
+    );
+    file.seek(SeekFrom::Start(offset))?;
+    let mut signature = [0; 4];
+    file.read_exact(&mut signature)?;
+    ensure!(&signature == b"PE\0\0", "Invalid player backup signature");
+    ensure!(
+        file_version(player)? == file_version(backup)?,
+        "Player backup version does not match the installed player. Refusing to restore a different build."
+    );
+    Ok(())
+}
+
+fn file_version(path: &Path) -> Result<(u32, u32)> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    let path = platform::wide(path);
+    let size = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), std::ptr::null_mut()) };
+    ensure!(size > 0, "Cannot read player version");
+    let mut bytes = vec![0u32; (size as usize).div_ceil(4)];
+    ensure!(
+        unsafe { GetFileVersionInfoW(path.as_ptr(), 0, size, bytes.as_mut_ptr().cast()) } != 0,
+        "Cannot read player version data"
+    );
+    let mut value = std::ptr::null_mut();
+    let mut length = 0;
+    ensure!(
+        unsafe {
+            VerQueryValueW(
+                bytes.as_ptr().cast(),
+                platform::wide("\\").as_ptr(),
+                &mut value,
+                &mut length,
+            )
+        } != 0
+            && !value.is_null()
+            && length as usize >= std::mem::size_of::<VS_FIXEDFILEINFO>(),
+        "Missing player version"
+    );
+    // VerQueryValue returns a pointer into bytes, kept alive until after this read.
+    let version = unsafe { std::ptr::read_unaligned(value.cast::<VS_FIXEDFILEINFO>()) };
+    ensure!(
+        version.dwSignature == 0xfeef04bd,
+        "Invalid player version signature"
+    );
+    Ok((version.dwFileVersionMS, version.dwFileVersionLS))
 }
 
 #[derive(Clone, Debug)]
@@ -380,6 +445,29 @@ fn stat_matches(stat: &str, length: u64, mode: u32, uid: u32, gid: u32) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn player_backup_requires_matching_size_header_and_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("System32/cmd.exe");
+        let backup = temp.path().join("player.bak");
+        fs::copy(&source, &backup).unwrap();
+        validate_player_backup(&source, &backup).unwrap();
+        let mut bytes = fs::read(&backup).unwrap();
+        bytes[0] = 0;
+        fs::write(&backup, &bytes).unwrap();
+        assert!(validate_player_backup(&source, &backup).is_err());
+        fs::write(&backup, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(validate_player_backup(&source, &backup).is_err());
+        fs::copy(&source, &backup).unwrap();
+        // VS_FIXEDFILEINFO is the canonical version resource, even in a backup
+        // whose extension is no longer .exe.
+        let mut bytes = fs::read(&backup).unwrap();
+        let signature = 0xfeef04bdu32.to_le_bytes();
+        let offset = bytes.windows(4).position(|b| b == signature).unwrap();
+        bytes[offset + 8] ^= 1;
+        fs::write(&backup, &bytes).unwrap();
+        assert!(validate_player_backup(&source, &backup).is_err());
+    }
     #[test]
     fn metadata_verification_rejects_wrong_owner_or_mode() {
         let stat = "Inode: 12 Type: regular Mode: 06755\nUser: 0 Group: 0 Size: 4968\nLinks: 1";

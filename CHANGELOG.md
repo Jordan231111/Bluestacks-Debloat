@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.4 — 2026-12-26
+
+- Align the native rooting flow with BluestacksRoot v23.3 at `eefcc3e`, using the same existing Magisk payload and guest templates.
+- Refuse root edits while another player is running. Stop only the selected player and its verified VM helper.
+- Match the companion's installer timeout, transfer retries, partial-install unroot fallback and full restore scope.
+- Check the player backup's size, header and version before using it. Require complete root inventory and bootstrap scans.
+- Keep per-instance unroot separate from restoring that instance's shared master and the installation-wide player.
+
 ## 1.1.3 — 2026-12-26
 
 - Add **Hide title bar offers** for Play & Win and Get Prime ([#4](https://github.com/Jordan231111/Bluestacks-Debloat/issues/4)). It is available separately and in Maximum. Recommended leaves the player file alone.

@@ -2,7 +2,7 @@
 
 Run `BluestacksDebloat.exe` without arguments for the desktop interface. Run `--help` for all commands. Previews are the default; changes require `--apply` or an explicit restore command.
 
-Use an administrator PowerShell window for CLI commands. Double-clicking the app requests UAC automatically. Host apply/restore and root operations stop BlueStacks automatically; `close` performs the same verified shutdown without applying settings.
+Use an administrator PowerShell window for CLI commands. Double-clicking the app requests UAC automatically. Host apply/restore and `close` stop the installation’s players and companions. Root operations require other players to be closed and stop only the selected player and its VM helper.
 
 Preview commands return the plan and any unavailable options. Apply returns one JSON result with applied, unchanged, failed and skipped counts, issues and a recovery path. A partial result exits nonzero so scripts can detect it; successfully applied independent changes are retained. Review again to retry remaining options.
 
@@ -46,7 +46,7 @@ Completed recovery points are automatically limited to the newest three recovery
 
 `host --maximum` selects the host stage, including BlueStacks-only hosts filtering, title bar offers, feature persistence and a high FPS limit. It preserves CPU/RAM and never silently roots Android. Apply guest and root-network changes separately while the selected instance is running.
 
-`root install --repair --apply` performs the full repair pipeline even when root already works. `root full-unroot --apply` restores every original shared master and the shared player; read the [rooting guide](ROOTING.md) first.
+`root install --repair --apply` performs the full repair pipeline even when root already works. `root full-unroot --apply` restores the selected instance’s shared master and the shared player, matching BluestacksRoot `Undo -Full`. Read the [rooting guide](ROOTING.md) first.
 
 For backup location, restore order, and troubleshooting, see the [runbook](RUNBOOK.md).
 
