@@ -124,8 +124,9 @@ pub fn report(install: &Installation) -> Result<Report> {
         .into_iter()
         .filter(|c| pids.contains(&c.pid) && c.remote_port != 0)
         .collect();
-    let re = regex::Regex::new(r"https?://([A-Za-z0-9.-]+)")?;
-    let log_domains: BTreeSet<_> = re
+    static DOMAIN: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"https?://([A-Za-z0-9.-]+)").unwrap());
+    let log_domains: BTreeSet<_> = DOMAIN
         .captures_iter(&discovery::log_tail(install).unwrap_or_default())
         .map(|c| c[1].to_ascii_lowercase())
         .collect();
@@ -140,18 +141,41 @@ pub fn hosts_block(input: &[u8], domains: &[&str]) -> Result<Vec<u8>> {
     crate::hosts::update(input, domains)
 }
 pub fn export(install: &Installation) -> Result<PathBuf> {
-    let dir = platform::state_dir().join("reports");
+    export_report(&report(install)?, &platform::state_dir())
+}
+
+pub fn export_report(report: &Report, root: &std::path::Path) -> Result<PathBuf> {
+    let dir = root.join("reports");
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!(
-        "network-{}.json",
-        chrono::Utc::now().format("%Y%m%d-%H%M%S")
+        "network-{}-{}.json",
+        chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+        uuid::Uuid::new_v4().simple()
     ));
-    platform::atomic_write(&path, &serde_json::to_vec_pretty(&report(install)?)?)?;
+    platform::atomic_write(&path, &serde_json::to_vec_pretty(report)?)?;
     Ok(path)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn export_preserves_displayed_snapshot_and_never_replaces_prior_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = Report {
+            sampled_at: "earlier".into(),
+            connections: vec![],
+            log_domains: vec!["example.com".into()],
+            explanation: "Test".into(),
+        };
+        let a = export_report(&snapshot, dir.path()).unwrap();
+        let b = export_report(&snapshot, dir.path()).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(
+            std::fs::read(a).unwrap(),
+            serde_json::to_vec_pretty(&snapshot).unwrap()
+        );
+    }
+
     #[test]
     fn hosts_preserves_unrelated_and_is_idempotent() {
         let input = b"127.0.0.1 localhost\r\n1.2.3.4 internal.example\r\n";

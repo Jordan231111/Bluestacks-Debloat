@@ -27,6 +27,16 @@ cargo test --locked --all-targets
 cargo build --release --locked
 ```
 
+## Optional live copy test
+
+With BlueStacks 5 and BlueStacks X installed, close the players and manager and run the following in an administrator shell.
+
+```powershell
+cargo test --release --locked --test live_host_copy -- --ignored
+```
+
+This test copies the installed player, configuration and Store directory into temporary storage. It runs the filesystem portion of Maximum there, verifies the backup, restores all three copies and checks that the contents match. It excludes the real registry, shortcuts, Windows hosts file and Android disks. Allow enough temporary space for the Store, the player and recovery files. The regular test suite skips this machine-specific check.
+
 Root payloads are checked into `assets/root` and verified by checksum. Normal builds do not require a local checkout of BluestacksRoot. The import script is only for maintainers updating those payloads; see [their provenance](../assets/root/NOTICE.md).
 
 The Windows GitHub Actions workflow performs the same checks and uploads a build artifact. Releases are published separately after validation.

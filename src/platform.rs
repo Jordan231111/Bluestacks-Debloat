@@ -7,6 +7,7 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -16,6 +17,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Storage::FileSystem::*,
+    System::Threading::WaitForSingleObject,
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 
@@ -119,12 +121,16 @@ fn run_impl(program: &Path, args: &[String], timeout: Duration, merge: bool) -> 
     }
     let stdout = reader(child.stdout.take().unwrap());
     let stderr = reader(child.stderr.take().unwrap());
-    let start = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if start.elapsed() >= timeout {
+    // Wait on the owned child handle while both output pipes drain. Polling
+    // used to add a full 30 ms tick to many short-lived HD-Adb calls.
+    let millis = timeout
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(u128::from(u32::MAX - 1)) as u32;
+    // SAFETY: Child owns this open process handle until after the wait.
+    let status = match unsafe { WaitForSingleObject(child.as_raw_handle(), millis) } {
+        WAIT_OBJECT_0 => child.wait()?,
+        WAIT_TIMEOUT => {
             let _ = child.kill();
             let _ = child.wait();
             bail!(
@@ -133,7 +139,12 @@ fn run_impl(program: &Path, args: &[String], timeout: Duration, merge: bool) -> 
                 timeout.as_secs()
             );
         }
-        std::thread::sleep(Duration::from_millis(30));
+        _ => {
+            let error = std::io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error).with_context(|| format!("Wait for {}", program.display()));
+        }
     };
     let mut out = stdout
         .recv_timeout(Duration::from_secs(3))

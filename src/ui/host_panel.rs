@@ -1,5 +1,20 @@
 use super::*;
 impl App {
+    pub(super) fn host_options(&self) -> HostOptions {
+        match self.tab {
+            Tab::Android => HostOptions {
+                enable_adb: true,
+                ..HostOptions::empty()
+            },
+            Tab::Cloud => HostOptions {
+                remove_x: self.options.remove_x,
+                remove_services: self.options.remove_services,
+                ..HostOptions::empty()
+            },
+            _ => self.options.clone(),
+        }
+    }
+
     fn recommended(&mut self) {
         self.options = HostOptions::default();
         self.maximum_selected = false;
@@ -32,10 +47,22 @@ impl App {
                 .into();
     }
     fn host_primary(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Shared PC & BlueStacks controls");
-        ui.checkbox(&mut self.options.ads, "Disable BlueStacks ad controls");
-        ui.label(RichText::new("Shared ad flags affect all instances. Gameplay-ad preferences apply to checked instances.").small().color(MUTED));
+        ui.strong("Cleanup for all instances");
+        ui.checkbox(
+            &mut self.options.ads,
+            "Reduce BlueStacks ads and startup banners",
+        );
+        ui.label(
+            RichText::new("In-game ad preferences apply only to the instances you checked.")
+                .small()
+                .color(MUTED),
+        );
         ui.label(RichText::new("The home screen's 'Popular games to play' row uses the launcher. See Network for launcher isolation (KernelSU or Magisk required).").small().color(MUTED));
+        ui.checkbox(
+            &mut self.options.hide_title_bar_offers,
+            "Hide title bar offers (player edit)",
+        );
+        ui.label(RichText::new("Hides downloaded shortcuts such as Play & Win and Get Prime. Edits HD-Player.exe for all instances and changes its digital signature. Undo in Backups & restore.").small().color(MUTED));
         ui.checkbox(
             &mut self.options.telemetry,
             "Disable BlueStacks statistics reporting",
@@ -67,9 +94,19 @@ impl App {
             "Enable up to 240 FPS and disable VSync",
         );
         ui.label(RichText::new("A higher limit can increase power use. Games and the display determine the frame rate you actually get.").small().color(MUTED));
-        ui.collapsing("Optional CPU / RAM changes (manual)",|ui|{
-            ui.label("Maximum keeps these allocations unchanged. Change this setting only if you want a different resource budget.");
-            egui::ComboBox::from_id_salt("performance").width(ui.available_width().min(300.0)).selected_text(match self.options.performance{Performance::Keep=>"Keep current CPU / RAM",Performance::Balanced=>"Balanced",Performance::Gaming=>"Gaming",Performance::LowMemory=>"Low memory"}).show_ui(ui,|ui|{for(value,label)in[(Performance::Keep,"Keep current CPU / RAM"),(Performance::Balanced,"Up to 4 cores / 4 GB"),(Performance::Gaming,"Up to 8 cores / 8 GB"),(Performance::LowMemory,"Up to 2 cores / 2 GB")]{ui.selectable_value(&mut self.options.performance,value,label);}});
+        ui.collapsing("Change CPU and RAM limits", |ui| {
+            ui.label(
+                "These limits apply to each selected instance. Maximum keeps the original values.",
+            );
+            let presets = [
+                (Performance::Keep, "Keep current CPU and RAM"),
+                (Performance::Balanced, "Balanced · up to 4 cores / 4 GB"),
+                (Performance::Gaming, "Gaming · up to 8 cores / 8 GB"),
+                (Performance::LowMemory, "Low memory · up to 2 cores / 2 GB"),
+            ];
+            for (value, label) in presets {
+                ui.radio_value(&mut self.options.performance, value, label);
+            }
         });
         ui.add_space(12.0);
         ui.strong("Shared performance & tools");
@@ -92,25 +129,41 @@ impl App {
         Self::heading(
             ui,
             "Debloat & tune",
-            "Checkboxes select options. Use Review and Apply in the fixed bottom bar.",
+            "Choose what to change, then review the details before applying. Recommended leaves the player file and cloud apps alone.",
         );
         self.instance_selection(ui);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Recommended").clicked() {
+            if ui
+                .add(
+                    egui::Button::new("Recommended")
+                        .selected(self.options == HostOptions::default()),
+                )
+                .clicked()
+            {
                 self.recommended();
             }
-            if ui.button("Maximum debloat").clicked() {
+            if ui
+                .add(egui::Button::new("Maximum debloat").selected(self.maximum_selected))
+                .clicked()
+            {
                 self.maximum();
+            }
+            if ui.button("Clear options").clicked() {
+                self.recommended();
+                self.options = HostOptions::empty();
+                self.selected.clear();
+                self.animations = false;
             }
         });
         if self.maximum_selected && self.options.performance == Performance::Keep {
             egui::Frame::group(ui.style()).inner_margin(12.0).show(ui,|ui|{
-            ui.strong("Maximum · CPU and RAM kept as they are");ui.label("Selects reviewed cleanup, cloud removal, GPU / high-FPS options, Android options and BlueStacks-only network controls. Includes a reversible player patch to keep feature choices after restart. Rooting remains separate.");
-            ui.label(RichText::new("Apply host changes using the bottom bar, then finish Android apps and Network. Root-only filtering needs KernelSU or Magisk.").color(MUTED));
+            ui.strong("Maximum keeps your CPU and RAM settings");
+            ui.label("Also selects cloud removal, a 240 FPS limit, local ADB, ad filtering and two reversible player edits. These hide title bar offers and keep your choices after restart.");
+            ui.label(RichText::new("Review Android apps and Network separately. Android network filters need KernelSU or Magisk.").color(MUTED));
         });
         }
         ui.add_space(10.0);
-        let before = format!("{:?}", self.options);
+        let before = self.options.clone();
         if ui.available_width() >= 730.0 {
             ui.columns(2, |columns| {
                 self.host_primary(&mut columns[0]);
@@ -122,7 +175,8 @@ impl App {
             self.host_tuning(ui);
         }
         ui.collapsing("Advanced player patch",|ui|{ui.checkbox(&mut self.options.patch,"Patch system-disk integrity checks");ui.label(RichText::new("The Root tab handles this automatically when rooting. It affects all instances and changes the player's signature. It is not a performance tweak.").small().color(MUTED));});
-        if before != format!("{:?}", self.options) {
+        if before != self.options {
+            self.maximum_selected = false;
             self.clear_preview();
         }
         ui.add_space(12.0);

@@ -2,7 +2,7 @@
 
 ## Normal use
 
-Double-click `BluestacksDebloat.exe` and accept the Windows UAC prompt. Use Overview to inspect or select custom folders. Administrator access is requested automatically when the app opens. Android tools need a running instance with local ADB enabled in BlueStacks Settings → Advanced.
+Double-click `BluestacksDebloat.exe` and accept the Windows UAC prompt. Use Overview to inspect or select custom folders. Administrator access is requested automatically when the app opens. If Android tools are off, **Android apps → Review ADB setup** prepares just the local access settings. Save your work, apply the setup, then start a scan on that page. You can also enable ADB in BlueStacks Settings → Advanced and refresh the instance list.
 
 Applying or restoring host changes automatically stops the selected installation's players, Multi-instance Manager, ADB, BstkSVC and cloud companions. Root operations use the same shutdown routine. The app attempts to sync reachable Android instances, requests normal closure, then terminates remaining verified BlueStacks processes and waits for shutdown before writing. Save progress in running games before applying. Review alone does not stop anything. **Stop BlueStacks** in Overview also runs this automatic shutdown.
 
@@ -14,6 +14,8 @@ Cloud removal keeps its files and registrations together: a failure restores cha
 
 Hosts editing recognizes exact standalone marker lines, reuses equivalent existing IPv4/IPv6 blocks, and preserves custom entries and comments. It retains existing text bytes, BOM and line endings. Conflicting manual mappings, damaged marker pairs and unsupported encodings are reported without changing the hosts file; other independent options can still apply. Each hostname normally needs one IPv4 rule and one IPv6 rule.
 
+To hide **Play & Win** and **Get Prime**, choose **Debloat & tune → Clear options → Hide title bar offers**. Review and apply before relaunching BlueStacks. This targets downloaded shortcuts in the Windows title bar. The Android service `gg.now.ads.service` handles a separate surface. Other downloaded buttons can disappear too. The edit affects every instance, invalidates the player signature and can be undone from **Backups & restore**. If the request path cannot be verified, the app skips this option. An emulator update can undo it.
+
 BlueStacks normally refreshes feature flags from its server during startup. **Keep these choices after restart**, included in Maximum, uses a validated player patch to stop that refresh. It affects all instances; configuration remains writable for normal settings and runtime ports. A recovery copy restores the original player and flags. Basic choices without this option may be reset by BlueStacks.
 
 **Review** and **Apply** stay in the fixed bottom bar on Debloat, BlueStacks X, Android apps, and Network. Review does not apply anything. The bar shows pending changes, no changes needed, or a verified completion message. Checkboxes select the next operation; they are not indicators of the installed state.
@@ -24,7 +26,7 @@ After cloud removal, start the emulator using **Start selected instance**, an ex
 
 In **Debloat & tune**, check the exact instances to change. **Select all** selects every discovered instance, including stopped ones; **Clear selection** disables Review until you choose an instance. The selection carries over to **Android apps**. CPU/RAM and notification/FPS options apply to each checked instance; shared PC options apply once. Host Apply closes every player in that installation, including unchecked instances.
 
-In **Android apps**, enable local ADB, then use **Start & scan selected instances**. Stopped instances boot one at a time, are scanned, and close afterward. Players that were already running stay open. App rows show how many selected instances have each app enabled; missing apps on another Android version are left alone. Review uses the exact scan snapshot without another boot. Apply verifies each guest identity and current values, then shows a separate result and recovery copy for each instance. An unavailable instance does not block the other ready instances.
+In **Android apps**, review and apply local ADB setup if prompted, then use **Start & scan selected instances**. Stopped instances boot one at a time, are scanned, and close afterward. Players that were already running stay open. App rows show how many selected instances have each app enabled; missing apps on another Android version are left alone. Review uses the exact scan snapshot without another boot. Apply verifies each guest identity and current values, then shows a separate result and recovery copy for each instance. An unavailable instance does not block the other ready instances.
 
 **Stop after current instance** completes the active instance and skips the rest of that queue. Recovery-storage failures also stop further queued writes. To retry failures or review new settings after Apply, scan again. Root and advanced Network controls use the separate single-instance picker.
 
@@ -32,7 +34,7 @@ In **Android apps**, enable local ADB, then use **Start & scan selected instance
 
 The app automatically keeps the **newest three verified completed recovery actions**, across normal and root operations. All per-instance copies from one Android batch count as one action and remain available together. This runs on desktop startup and after changes. Before removing older points, it checks the retained recovery files. Unfinished, unrecognized, or damaged recovery records are reported and protected when they need inspection; these can temporarily exceed the limit. There is no retention setting.
 
-Use **Delete backup** to permanently remove a completed point and its recorded cloud recovery copies. **Check backup integrity** streams each file through SHA-256 and shows missing, truncated, or corrupt content. All recovery files are checked before an explicit restore changes live files. New journals contain their own checksum; v1.0.0 journals remain readable, but their original metadata did not have that checksum.
+Use **Delete backup** to permanently remove a completed point and its recorded cloud recovery copies. Opening Backups checks metadata and file presence. **Check backup integrity** streams each file through SHA-256 and shows missing, truncated, or corrupt content. All recovery files are checked before an explicit restore changes live files. New journals contain their own checksum; v1.0.0 journals remain readable, but their original metadata did not have that checksum.
 
 Cleanup records its exact file list before deletion and resumes an interrupted deletion. Unknown files, links/junctions, unexpected archive paths, and modified cloud recovery folders stop cleanup and remain visible for inspection. Cleanup failures are reported separately from successful configuration changes.
 
@@ -60,7 +62,7 @@ Android backups include the exact instance and a hashed Android identity. Start 
 | Launcher search or Store fails | This is an expected effect of launcher network isolation. Use Google Play directly or restore the root-network operation. |
 | Ads return after an update | Inspect and preview again; updates can replace flags, APKs and cloud products. |
 
-Network reports and Android screenshots are saved locally under the app's data folder. They are not uploaded. Review them before sharing; screenshots can contain personal content.
+Use **Capture network snapshot** followed by **Save this snapshot** to export the displayed sample. Network reports and Android screenshots are saved locally under the app's data folder. They are not uploaded. Review them before sharing; screenshots can contain personal content.
 
 For root installation, repair, unroot and full disk recovery, use the [rooting runbook](ROOTING.md). The Root tab performs shutdown, staged installation and verification in one operation. Its large disk recovery copies are distinct from ordinary debloat backups.
 

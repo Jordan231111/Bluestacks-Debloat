@@ -46,20 +46,61 @@ impl App {
         self.batch_report = None;
     }
 
+    pub(super) fn review_blocker(&self) -> Option<&'static str> {
+        let Some(snapshot) = &self.snapshot else {
+            return Some("Open Overview to find BlueStacks 5.");
+        };
+        if matches!(self.tab, Tab::Host | Tab::Android) && self.instances.is_empty() {
+            return Some("Select at least one instance.");
+        }
+        match self.tab {
+            Tab::Host if self.options == HostOptions::empty() => {
+                Some("Choose an option or use Recommended.")
+            }
+            Tab::Cloud if !self.options.remove_x && !self.options.remove_services => {
+                Some("Select a cloud app to remove.")
+            }
+            Tab::Network if !self.root_hosts && !self.root_isolate => {
+                Some("Choose a filter below to review Android changes.")
+            }
+            Tab::Network | Tab::Cloud if self.instance.is_empty() => {
+                Some("Choose an Android instance first.")
+            }
+            Tab::Android if snapshot.adb_enabled && self.scans.is_empty() => {
+                Some("Scan the selected instances first.")
+            }
+            Tab::Android
+                if snapshot.adb_enabled && self.scans.iter().all(|s| s.error.is_some()) =>
+            {
+                Some("Check the scan errors and try again.")
+            }
+            Tab::Android
+                if snapshot.adb_enabled && self.selected.is_empty() && !self.animations =>
+            {
+                Some("Choose an app or select shorter animations.")
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn needs_adb_setup(&self) -> bool {
+        self.tab == Tab::Android && self.snapshot.as_ref().is_some_and(|s| !s.adb_enabled)
+    }
+
     pub(super) fn action_bar(&mut self, ui: &mut egui::Ui) -> Option<ReviewAction> {
         let count = self
             .batch_plan
             .as_ref()
             .map(batch::BatchPlan::change_count)
             .or_else(|| self.plan.as_ref().map(Self::change_count));
+        let blocked = self.review_blocker();
+        let setup = self.needs_adb_setup();
         let can_apply = !self.busy
             && self.error.is_none()
-            && (self
-                .batch_plan
-                .as_ref()
-                .is_some_and(|p| p.change_count() > 0)
+            && count.is_some_and(|count| count > 0)
+            && (self.batch_plan.is_some()
                 || self.plan.as_ref().is_some_and(|p| {
-                    !p.operations.is_empty() && (p.guest.is_some() || platform::is_admin())
+                    p.guest.is_some() || self.snapshot.as_ref().is_some_and(|s| s.admin)
                 }));
         let mut action = None;
         let (title, hint, color) = if self.busy {
@@ -116,7 +157,7 @@ impl App {
                 let hint = if self.batch_plan.is_some() {
                     "Apply processes the ready Android instances one at a time. See unavailable instances below."
                 } else if self.plan.as_ref().is_some_and(|p| p.guest.is_none()) {
-                    if platform::is_admin() {
+                    if self.snapshot.as_ref().is_some_and(|s| s.admin) {
                         "Apply automatically closes BlueStacks and its companions before making these changes."
                     } else {
                         "Review only. Restart as administrator to apply host changes."
@@ -150,6 +191,10 @@ impl App {
                 ),
                 if applied.report.has_issues() {
                     "Successful changes remain applied. Open Activity for errors, then Review to retry the remaining options."
+                } else if self.tab == Tab::Android {
+                    "Local Android tools are ready. Scan your selected instances above."
+                } else if applied.report.backup.is_none() {
+                    "No files were changed and no new recovery copy was needed."
                 } else {
                     "Recovery saved. Use Backups & restore to undo this operation."
                 },
@@ -159,10 +204,22 @@ impl App {
                     ACCENT
                 },
             )
+        } else if let Some(reason) = blocked {
+            (
+                reason.into(),
+                "Review becomes available when the selection is ready.",
+                MUTED,
+            )
+        } else if setup {
+            (
+                "Set up local Android tools".into(),
+                "Review checks ADB settings only. Applying will close BlueStacks.",
+                MUTED,
+            )
         } else {
             (
-                "Review your selected options".into(),
-                "Checkboxes select options. Review checks what still needs changing.",
+                "Ready for review".into(),
+                "Review shows the exact changes. Nothing is applied until you choose Apply.",
                 MUTED,
             )
         };
@@ -170,10 +227,8 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    !self.busy && self.snapshot.is_some()
-                        && (!matches!(self.tab, Tab::Host | Tab::Android) || !self.instances.is_empty())
-                        && (self.tab != Tab::Android || !self.scans.is_empty()),
-                    egui::Button::new(if compact { "1. Review" } else { "1. Review changes" })
+                    !self.busy && blocked.is_none(),
+                    egui::Button::new(if compact { "1. Review" } else if setup { "1. Review ADB setup" } else { "1. Review changes" })
                         .min_size(egui::vec2(0.0, 40.0)),
                 )
                 .on_hover_text("Checks the current settings and shows what would change. Does not apply changes.")
@@ -200,7 +255,7 @@ impl App {
             {
                 action = Some(ReviewAction::Apply);
             }
-            if let Some(applied) = &self.applied
+            if !self.busy && let Some(applied) = &self.applied
                 && let Some(backup) = &applied.report.backup
                 && ui.small_button("Open recovery copy").clicked()
                 && let Err(error) = platform::open_folder(backup)
@@ -235,9 +290,13 @@ impl App {
         }
         match action {
             ReviewAction::Review => {
+                if self.review_blocker().is_some() {
+                    return;
+                }
                 self.clear_preview();
                 match self.tab {
-                    Tab::Host | Tab::Cloud => self.preview_host(ctx, self.tab == Tab::Cloud),
+                    Tab::Host | Tab::Cloud => self.preview_host(ctx),
+                    Tab::Android if self.needs_adb_setup() => self.preview_host(ctx),
                     Tab::Android => {
                         if !self.scans.is_empty() {
                             let scans = self.scans.clone();

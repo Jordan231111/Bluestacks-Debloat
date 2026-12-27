@@ -13,6 +13,7 @@ Windows 10/11 **64-bit**. Download and double-click the executable. No Rust inst
 | Feature | What you get |
 |---|---|
 | **Debloat** | Disable reviewed ads, promotions, telemetry, automatic downloads, and optional Android packages. |
+| **Hide title bar offers** | Hide downloaded Play & Win and Get Prime shortcuts with an optional, reversible player edit. |
 | **Multiple instances** | Select several instances, review once, and debloat them in a queue with a result and recovery copy for each. |
 | **Remove BlueStacks X** | Remove X/Store and the separate cloud Services companion while keeping the local emulator and Android data. |
 | **Maximum preset** | Select the available debloat and tuning options, including a 240 FPS limit. **CPU cores and RAM stay unchanged.** |
@@ -24,20 +25,22 @@ The interface adapts to smaller windows and Windows display scaling, with adjust
 
 ## Get started
 
-1. **Open the app**, accept Windows' administrator prompt, and check the instances you want in Debloat & tune. Installation folders are detected automatically.
-2. **Choose your options** in Debloat & tune, or select Maximum debloat.
-3. **Review, then apply using the fixed bottom bar.** Apply closes BlueStacks and its companions automatically, saves recovery copies, and verifies the changes.
-4. **Open Android apps**, enable local ADB, and scan the selected instances. Stopped instances can start and close one at a time; already running players stay open. Select apps, Review, then Apply. Network root controls and Root BlueStacks use the single-instance picker.
+1. Open the app, accept the Windows administrator prompt and select **Choose cleanup options**.
+2. In **Debloat & tune**, check the instances you use. **Recommended** selects ad settings, statistics and automatic downloads. It leaves the player executable, CPU, RAM and cloud apps alone.
+3. Select **Review changes**. Expand any row to see the details. Save your games before applying PC changes, which close all BlueStacks windows. The app creates a recovery copy and checks what changed.
+4. For optional Android cleanup, open **Android apps**. If local tools are off, review and apply **ADB setup** here. Then scan, choose apps, review and apply. Stopped instances can run one at a time. Already running instances stay open.
 
-Already using **KernelSU**? Enable **Shell** in KernelSU Manager and keep **Magic Mount-rs** enabled before using Network root controls. The **Root BlueStacks** tab installs Magisk; leave it alone on a KernelSU instance.
+**Just want to hide Play & Win and Get Prime?** In **Debloat & tune**, choose **Clear options** → **Hide title bar offers** → **Review changes** → **Apply**. The Windows player downloads these buttons separately from Android ads. This changes the digital signature of `HD-Player.exe` for the installation and may hide other downloaded shortcuts. Use **Backups & restore** to undo it. This option requires neither Android tools nor root.
 
-Maximum selects options across tabs and includes a reversible player patch to keep feature choices after restart; apply each stage when prompted. Use **Backups & restore** to undo debloat changes, or the Root tab for disk recovery.
+Already using **KernelSU**? Enable **Shell** in KernelSU Manager and keep **Magic Mount-rs** enabled before using Network root controls. The **Root BlueStacks** tab installs Magisk. Leave it alone on a KernelSU instance.
+
+Maximum selects options across tabs and includes two reversible player edits for title bar offers and feature persistence. Review and apply each stage separately. Use **Backups & restore** to undo debloat changes, or the Root tab for disk recovery.
 
 If one independent option fails, successful changes stay applied. The app shows what applied, failed or was skipped. Related cloud-removal steps and root-installation stages stay together for recovery.
 
 ## Before you use it
 
-- Latest live validation: **BlueStacks 5.22.288.1014 / Android 13**, including Maximum, Android apps and both network controls with KernelSU; the earlier Magisk installation and restart checks also remain documented. Earlier **5.22.265.1013** validation covered Nougat 32/64-bit and Android 9/11/13 batches, persistence and restore. See the [validation record](docs/VALIDATION.md) for exact scope.
+- Version 1.1.3 was tested on **BlueStacks 5.22.166.1003** with fresh Android 7 and 13 guests. Earlier testing covered **BlueStacks 5.22.288.1014 / Android 13**, including Maximum, Android apps and both network controls with KernelSU; the earlier Magisk installation and restart checks also remain documented. Earlier **5.22.265.1013** validation covered Nougat 32/64-bit and Android 9/11/13 batches, persistence and restore. See the [validation record](docs/VALIDATION.md) for exact scope.
 - Rooting and binary patching are optional advanced features. Some games reject rooted devices. A higher FPS limit does not guarantee higher performance and can increase power use.
 - Launcher isolation also disables its online recommendations, search, and Store features. It requires Magisk, or KernelSU with an active Magic Mount-rs metamodule.
 - Recovery copies use disk space. Unfinished or damaged recovery points stay visible for inspection. Root recovery restores data to its saved point in time. This release is unsigned.

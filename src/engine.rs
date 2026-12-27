@@ -17,7 +17,7 @@ pub enum Performance {
     Gaming,
     LowMemory,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostOptions {
     pub ads: bool,
     pub telemetry: bool,
@@ -31,6 +31,8 @@ pub struct HostOptions {
     pub patch: bool,
     #[serde(default)]
     pub keep_features: bool,
+    #[serde(default)]
+    pub hide_title_bar_offers: bool,
     pub enable_adb: bool,
     pub remove_x: bool,
     pub remove_services: bool,
@@ -49,6 +51,7 @@ impl Default for HostOptions {
             hosts: false,
             patch: false,
             keep_features: false,
+            hide_title_bar_offers: false,
             enable_adb: false,
             remove_x: false,
             remove_services: false,
@@ -56,6 +59,15 @@ impl Default for HostOptions {
     }
 }
 impl HostOptions {
+    pub fn empty() -> Self {
+        Self {
+            ads: false,
+            telemetry: false,
+            smart_downloads: false,
+            ..Self::default()
+        }
+    }
+
     pub fn maximum() -> Self {
         Self {
             cloud: true,
@@ -66,6 +78,7 @@ impl HostOptions {
             high_fps: true,
             hosts: true,
             keep_features: true,
+            hide_title_bar_offers: true,
             enable_adb: true,
             ..Self::default()
         }
@@ -100,16 +113,52 @@ pub fn host_plan_many(
     let mut notes = Vec::new();
     let mut issues = Vec::new();
     let mut atomic_groups = Vec::new();
+    // Preserve the representation of each setting. Unknown values must not
+    // silently turn into booleans or resource limits on a newer player.
     let mut set = |key: &str, value: &str| {
-        if let Some(before) = config.get(key)
-            && before != value
-        {
+        let Some(before) = config.get(key) else {
+            return;
+        };
+        let numeric = matches!(key.rsplit('.').next(), Some("cpus" | "ram" | "max_fps"));
+        let after = if !numeric {
+            match before {
+                // BlueStacks 5.22 uses -1 for the initial mobile notification
+                // preference. Preserve that exact value in the recovery edit.
+                "-1" if key.ends_with(".enable_mobile_notifications") => value,
+                "true" | "false" => {
+                    if value == "1" {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                }
+                "0" | "1" => value,
+                _ => {
+                    issues.push(ApplyIssue::skipped(
+                        key,
+                        "Unrecognized on/off setting. Kept its current value.",
+                        1,
+                    ));
+                    return;
+                }
+            }
+        } else if before.parse::<u32>().is_ok() {
+            value
+        } else {
+            issues.push(ApplyIssue::skipped(
+                key,
+                "Unrecognized number. Kept its current value.",
+                1,
+            ));
+            return;
+        };
+        if before != after {
             changes.insert(
                 key.into(),
                 Edit {
                     key: key.into(),
                     before: before.into(),
-                    after: value.into(),
+                    after: after.into(),
                 },
             );
         }
@@ -122,12 +171,7 @@ pub fn host_plan_many(
     ] {
         if enabled {
             for key in keys {
-                match config.get(key) {
-                    Some("1") => set(key, "0"),
-                    Some("true") => set(key, "false"),
-                    Some("0" | "false") | None => {}
-                    Some(_) => notes.push(format!("Skipped {key}: unsupported non-boolean value")),
-                }
+                set(key, "0");
             }
         }
     }
@@ -135,6 +179,9 @@ pub fn host_plan_many(
         let instance_key = |name: &str| format!("bst.instance.{instance}.{name}");
         if options.ads {
             set(&instance_key("split_ad_enabled"), "0");
+        }
+        if options.cloud {
+            set(&instance_key("show_nowbux_rewards_red_dot_onboarding"), "0");
         }
         if options.quiet {
             set(&instance_key("enable_notifications"), "0");
@@ -151,8 +198,10 @@ pub fn host_plan_many(
             };
             set(&instance_key("cpus"), &cores.min(cpu_budget).to_string());
             set(&instance_key("ram"), &ram.min(mem_budget).to_string());
-            set(&instance_key("max_fps"), &fps.to_string());
-            set(&instance_key("enable_high_fps"), "0");
+            if !options.high_fps {
+                set(&instance_key("max_fps"), &fps.to_string());
+                set(&instance_key("enable_high_fps"), "0");
+            }
         }
         if options.high_fps {
             set(&instance_key("enable_high_fps"), "1");
@@ -160,12 +209,17 @@ pub fn host_plan_many(
             set(&instance_key("enable_vsync"), "0");
         }
     }
-    if options.enable_adb {
-        set("bst.enable_adb_access", "1");
-        set("bst.enable_adb_remote_access", "0");
-    }
     if options.gpu {
         set("bst.prefer_dedicated_gpu", "1");
+    }
+    if options.enable_adb {
+        match (config.get("bst.enable_adb_access"), config.get("bst.enable_adb_remote_access")) {
+            (Some("0" | "1"), Some("0" | "1")) => {
+                set("bst.enable_adb_access", "1");
+                set("bst.enable_adb_remote_access", "0");
+            }
+            _ => issues.push(ApplyIssue::skipped("Local Android tools (ADB)", "This version does not expose both local and remote ADB settings. Check BlueStacks Settings > Advanced.", 1)),
+        }
     }
     if options.performance != Performance::Keep {
         notes.push("CPU/RAM limits apply to each selected instance. Running several together increases total memory use. Renderer and resolution stay as configured.".into());
@@ -179,7 +233,15 @@ pub fn host_plan_many(
     if !edits.is_empty() {
         let after = config.edit(&edits, false)?;
         operations.push(Operation {
-            label: format!("Update {} existing BlueStacks settings", edits.len()),
+            label: format!(
+                "Update {} BlueStacks {}",
+                edits.len(),
+                if edits.len() == 1 {
+                    "setting"
+                } else {
+                    "settings"
+                }
+            ),
             target: Target::Config {
                 path: install.conf(),
                 edits,
@@ -227,16 +289,16 @@ pub fn host_plan_many(
         }
         notes.push("Hosts filtering is optional and system-wide. It does not guarantee filtering inside Android, or cover encrypted DNS, hard-coded IPs or every ad provider. Rewarded in-game ads can stop working.".into());
     }
-    if options.patch || options.keep_features {
+    if options.patch || options.keep_features || options.hide_title_bar_offers {
         let path = install.player();
         let before = fs::read(&path);
         if let Ok(before) = before {
-            let mut after = before.clone();
+            let mut modified: Option<Vec<u8>> = None;
             let mut patches = Vec::new();
             if options.patch {
-                match patch::patched(&after) {
+                match patch::patched(modified.as_deref().unwrap_or(&before)) {
                     Ok((updated, report)) => {
-                        after = updated;
+                        modified = Some(updated);
                         patches.push("system-disk integrity checks");
                         notes.push(format!("Integrity patch: {} candidate site(s), {} already patched. Changes affect all instances using this player and invalidate its Authenticode signature.",report.offsets.len(),report.already_patched));
                     }
@@ -247,21 +309,37 @@ pub fn host_plan_many(
                     )),
                 }
             }
-            if options.keep_features {
-                match patch::persistent_features(&after) {
-                    Ok((updated, _)) => {
-                        after = updated;
-                        patches.push("keep selected feature flags after restart");
-                        notes.push("Feature persistence blocks BlueStacks' remote configuration refresh. It affects all instances and changes the player signature. Restore its recovery copy to re-enable that refresh; a BlueStacks update can replace the patch. Windows and Android configuration remain writable.".into());
+            for (enabled, endpoint, label, note) in [
+                (
+                    options.keep_features,
+                    patch::PlayerEndpoint::Features,
+                    "Keep feature choices after restart",
+                    "Stops automatic feature updates from resetting local choices.",
+                ),
+                (
+                    options.hide_title_bar_offers,
+                    patch::PlayerEndpoint::TitleBar,
+                    "Hide title bar offers",
+                    "Stops the player from fetching promotional buttons such as Play & Win and Get Prime. Other downloaded title bar shortcuts may also disappear.",
+                ),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                let after = modified.get_or_insert_with(|| before.clone());
+                match endpoint.disable(after) {
+                    Ok(Some(_)) => {
+                        patches.push(label);
+                        notes.push(note.into());
                     }
-                    Err(error) => issues.push(ApplyIssue::skipped(
-                        "Keep feature choices after restart",
-                        format!("{error:#}; feature flags may reset when BlueStacks starts"),
-                        1,
-                    )),
+                    Ok(None) => {}
+                    Err(error) => issues.push(ApplyIssue::skipped(label, format!("{error:#}"), 1)),
                 }
             }
-            if before != after {
+            if !patches.is_empty() && (options.keep_features || options.hide_title_bar_offers) {
+                notes.push("Editing HD-Player.exe affects every instance and invalidates its digital signature. Backups & restore can undo the edit. A BlueStacks update can replace it.".into());
+            }
+            if let Some(after) = modified.filter(|after| *after != before) {
                 operations.push(Operation {
                     label: format!("Patch player: {}", patches.join("; ")),
                     target: Target::File { path },
@@ -273,7 +351,9 @@ pub fn host_plan_many(
             issues.push(ApplyIssue::skipped(
                 "Player patches",
                 error,
-                usize::from(options.patch) + usize::from(options.keep_features),
+                usize::from(options.patch)
+                    + usize::from(options.keep_features)
+                    + usize::from(options.hide_title_bar_offers),
             ));
         }
     }
@@ -310,7 +390,7 @@ pub fn host_plan_many(
         .map(|n| n.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    notes.push(format!("Selected instances: {names}. Instance settings apply only to this selection. Shared PC settings apply once and affect all instances. Apply closes all BlueStacks instances and companions before making host changes. Review does not stop anything."));
+    notes.push(format!("Selected instances: {names}. Shared PC settings affect all instances. Applying closes BlueStacks and its companions."));
     Ok(Plan {
         installation: install.clone(),
         guest: None,
@@ -353,17 +433,40 @@ pub fn guest_plan(
     animations: bool,
 ) -> Result<Plan> {
     let adb = Client::connect(install, instance)?;
-    guest_plan_connected(&adb, selected, animations)
+    guest_plan_with_recommendations(&adb, selected, animations, false)
+}
+
+pub fn guest_plan_with_recommendations(
+    adb: &Client,
+    selected: &[String],
+    animations: bool,
+    recommended: bool,
+) -> Result<Plan> {
+    let packages = if recommended || !selected.is_empty() {
+        adb.candidates()?
+    } else {
+        Vec::new()
+    };
+    let mut selection = selected.to_vec();
+    if recommended {
+        selection.extend(
+            packages
+                .iter()
+                .filter(|p| p.recommended)
+                .map(|p| p.name.clone()),
+        );
+    }
+    guest_plan_connected(adb, &packages, &selection, animations)
 }
 
 pub(crate) fn guest_plan_connected(
     adb: &Client,
+    candidates: &[Package],
     selected: &[String],
     animations: bool,
 ) -> Result<Plan> {
     let install = &adb.guest.installation;
     let instance = &adb.guest.instance;
-    let candidates = adb.candidates()?;
     let mut operations = Vec::new();
     let mut issues = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -441,6 +544,65 @@ pub fn root_plan(
 mod tests {
     use super::*;
     #[test]
+    fn high_fps_wins_over_manual_preset_and_unknown_settings_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = Installation {
+            install_dir: dir.path().into(),
+            data_dir: dir.path().into(),
+            version: "fixture".into(),
+            source: "fixture".into(),
+        };
+        for path in [install.player(), install.adb()] {
+            fs::write(path, []).unwrap();
+        }
+        fs::create_dir_all(dir.path().join("Engine/Pie64")).unwrap();
+        fs::write(dir.path().join("Engine/Pie64/Pie64.bstk"), []).unwrap();
+        let text = concat!(
+            "bst.feature.show_quest_icon=true\n",
+            "bst.instance.Pie64.split_ad_enabled=custom\n",
+            "bst.instance.Pie64.enable_mobile_notifications=-1\n",
+            "bst.instance.Pie64.max_fps=240\n",
+            "bst.instance.Pie64.enable_high_fps=1\n",
+            "bst.instance.Pie64.cpus=auto\n",
+            "bst.instance.Pie64.ram=3072\n",
+            "bst.instance.Pie64.show_nowbux_rewards_red_dot_onboarding=true\n",
+            "bst.instance.Pie64_1.show_nowbux_rewards_red_dot_onboarding=true\n"
+        );
+        fs::write(install.conf(), text).unwrap();
+        let snapshot = discovery::snapshot(install).unwrap();
+        let options = HostOptions {
+            high_fps: true,
+            quiet: true,
+            cloud: true,
+            performance: Performance::LowMemory,
+            ..HostOptions::default()
+        };
+        let plan = host_plan(&snapshot, "Pie64", &options).unwrap();
+        assert_eq!(plan.issues.len(), 2);
+        let Value::Bytes(ref result) = plan.operations[0].after else {
+            panic!()
+        };
+        let after = Config::parse(String::from_utf8(result.clone()).unwrap()).unwrap();
+        for (key, value) in [
+            ("bst.feature.show_quest_icon", "false"),
+            ("bst.instance.Pie64.split_ad_enabled", "custom"),
+            ("bst.instance.Pie64.enable_mobile_notifications", "0"),
+            ("bst.instance.Pie64.cpus", "auto"),
+            ("bst.instance.Pie64.max_fps", "240"),
+            ("bst.instance.Pie64.enable_high_fps", "1"),
+            (
+                "bst.instance.Pie64.show_nowbux_rewards_red_dot_onboarding",
+                "false",
+            ),
+            (
+                "bst.instance.Pie64_1.show_nowbux_rewards_red_dot_onboarding",
+                "true",
+            ),
+        ] {
+            assert_eq!(after.get(key), Some(value), "{key}");
+        }
+    }
+    #[test]
     fn batch_host_applies_shared_settings_once_and_restores_every_selected_instance() {
         let t = tempfile::tempdir().unwrap();
         for file in ["HD-Player.exe", "HD-Adb.exe"] {
@@ -466,6 +628,7 @@ mod tests {
             cpu_count: 16,
             ram_mb: 32768,
             admin: true,
+            adb_enabled: true,
         };
         let options = HostOptions {
             high_fps: true,
@@ -555,14 +718,16 @@ mod tests {
             cpu_count: 8,
             ram_mb: 16384,
             admin: false,
+            adb_enabled: true,
         };
         let options = HostOptions {
             patch: true,
             keep_features: true,
+            hide_title_bar_offers: true,
             ..HostOptions::default()
         };
         let plan = host_plan(&snapshot, "Pie64", &options).unwrap();
-        assert_eq!(plan.issues.len(), 2);
+        assert_eq!(plan.issues.len(), 3);
         assert!(plan.issues.iter().all(|issue| issue.skipped));
         assert_eq!(plan.operations.len(), 1);
         assert!(matches!(plan.operations[0].target, Target::Config { .. }));
@@ -601,6 +766,7 @@ mod tests {
             cpu_count: 16,
             ram_mb: 32768,
             admin: false,
+            adb_enabled: true,
         };
         let plan = host_plan(&snapshot, "Pie64", &HostOptions::default()).unwrap();
         let Value::Bytes(after) = &plan.operations[0].after else {
@@ -638,6 +804,7 @@ mod tests {
             cpu_count: 16,
             ram_mb: 32768,
             admin: false,
+            adb_enabled: true,
         };
         let mut options = HostOptions::maximum();
         options.gpu = false;
@@ -645,6 +812,7 @@ mod tests {
         options.remove_x = false;
         options.remove_services = false;
         options.keep_features = false;
+        options.hide_title_bar_offers = false;
         let plan = host_plan(&snapshot, "Pie64", &options).unwrap();
         let Value::Bytes(after) = &plan.operations[0].after else {
             panic!()

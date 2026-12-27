@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -30,6 +30,8 @@ pub struct Record {
     pub problem: Option<String>,
     pub verified: bool,
     pub batch_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub android_instance: Option<String>,
 }
 
 fn journal_name(kind: Kind) -> &'static str {
@@ -143,6 +145,10 @@ pub fn list(root: &Path) -> Result<Vec<Record>> {
                         kind,
                         problem: None,
                         verified: false,
+                        android_instance: journal
+                            .pointer("/guest/instance")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
                         batch_id: journal
                             .get("batch_id")
                             .filter(|v| !v.is_null())
@@ -153,7 +159,7 @@ pub fn list(root: &Path) -> Result<Vec<Record>> {
                             })
                             .transpose()?,
                     };
-                    record.problem = verify_record(root, &record, false)
+                    record.problem = verify_contents(&journal, &record, false)
                         .err()
                         .map(|e| format!("{e:#}"));
                     Ok(record)
@@ -168,15 +174,16 @@ pub fn list(root: &Path) -> Result<Vec<Record>> {
                     problem: Some(format!("{error:#}")),
                     verified: false,
                     batch_id: None,
+                    android_instance: None,
                 });
             records.push(record);
         }
     }
-    records.sort_by(|a, b| {
-        chrono::DateTime::parse_from_rfc3339(&b.created)
-            .ok()
-            .cmp(&chrono::DateTime::parse_from_rfc3339(&a.created).ok())
-            .then_with(|| b.path.cmp(&a.path))
+    records.sort_by_cached_key(|record| {
+        std::cmp::Reverse((
+            chrono::DateTime::parse_from_rfc3339(&record.created).ok(),
+            record.path.clone(),
+        ))
     });
     Ok(records)
 }
@@ -237,6 +244,10 @@ fn cloud_path(directory: &Value) -> Result<PathBuf> {
 }
 fn verify_record(root: &Path, record: &Record, hashes: bool) -> Result<()> {
     let journal = read(root, &record.path, record.kind)?;
+    verify_contents(&journal, record, hashes)
+}
+
+fn verify_contents(journal: &Value, record: &Record, hashes: bool) -> Result<()> {
     ensure!(
         record.status != "Deleting",
         "Deletion was interrupted; the app will retry cleanup"
@@ -483,7 +494,9 @@ fn delete_plan(root: &Path, record: &Record) -> Result<DeletePlan> {
     })
 }
 fn delete_locked(root: &Path, record: &Record) -> Result<()> {
-    let mut plan = delete_plan(root, record)?;
+    execute_delete(record, delete_plan(root, record)?)
+}
+fn execute_delete(record: &Record, mut plan: DeletePlan) -> Result<()> {
     let key = if record.kind == Kind::Root {
         "stage"
     } else {
@@ -526,7 +539,7 @@ fn prune_locked(
     current: Option<&Path>,
     log: &mut impl FnMut(String),
 ) -> Result<usize> {
-    let mut kept = BTreeSet::new();
+    let mut kept = 0;
     let mut deleted = 0;
     let mut problems = Vec::new();
     let mut records = list(root)?;
@@ -539,40 +552,76 @@ fn prune_locked(
         let record = records.remove(index);
         records.insert(0, record);
     }
+    // A batch is one recovery action, even if older entries are interleaved.
+    // A damaged or incomplete member must not make another good action expire.
+    let mut groups: Vec<Vec<Record>> = Vec::new();
+    let mut batches = BTreeMap::new();
     for record in records {
-        let result = (|| -> Result<()> {
-            if record.status == "Deleting" {
-                delete_locked(root, &record)?;
-                deleted += 1;
-                return Ok(());
+        if record.status == "Deleting" {
+            match delete_locked(root, &record) {
+                Ok(()) => deleted += 1,
+                Err(error) => problems.push(format!("{}: {error:#}", record.path.display())),
             }
-            if !record.can_delete {
-                anyhow::bail!(
+            continue;
+        }
+        let index = match &record.batch_id {
+            Some(id) => *batches.entry(id.clone()).or_insert(groups.len()),
+            None => groups.len(),
+        };
+        if index == groups.len() {
+            groups.push(Vec::new());
+        }
+        groups[index].push(record);
+    }
+    let may_expire = groups.len() > KEEP_LATEST;
+    for group in groups {
+        let mut healthy = true;
+        for record in &group {
+            let result = if !record.can_delete || record.problem.is_some() {
+                Err(anyhow::anyhow!(
                     "{}",
                     record
                         .problem
                         .as_deref()
                         .unwrap_or("Recovery is unfinished")
-                );
-            }
-            let group = record
-                .batch_id
-                .clone()
-                .unwrap_or_else(|| record.path.to_string_lossy().into_owned());
-            if kept.contains(&group) || kept.len() < KEEP_LATEST {
-                log(format!("Checking retained backup: {}", record.title));
-                verify_record(root, &record, true)?;
-                kept.insert(group);
+                ))
+            } else if may_expire {
+                log(format!("Checking backup: {}", record.title));
+                verify_record(root, record, true)
             } else {
-                // A damaged old point cannot displace a newer verified recovery point.
-                delete_locked(root, &record)?;
-                deleted += 1;
-                log(format!("Removed old backup: {}", record.title));
+                // Nothing can expire. Metadata has already been checked by list().
+                // Full hashes are still required for audit, restore and retirement.
+                Ok(())
+            };
+            if let Err(error) = result {
+                healthy = false;
+                problems.push(format!("{}: {error:#}", record.path.display()));
             }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            problems.push(format!("{}: {error:#}", record.path.display()));
+        }
+        if !healthy {
+            continue;
+        }
+        if kept < KEEP_LATEST {
+            kept += 1;
+            continue;
+        }
+        // Preflight every member before deleting the first one.
+        let plans = group
+            .iter()
+            .map(|r| delete_plan(root, r))
+            .collect::<Result<Vec<_>>>();
+        match plans {
+            Err(error) => problems.push(format!("{}: {error:#}", group[0].path.display())),
+            Ok(plans) => {
+                for (record, plan) in group.iter().zip(plans) {
+                    if let Err(error) = execute_delete(record, plan) {
+                        problems.push(format!("{}: {error:#}", record.path.display()));
+                        break;
+                    }
+                    deleted += 1;
+                    log(format!("Removed old backup: {}", record.title));
+                }
+            }
         }
     }
     ensure!(
@@ -602,6 +651,37 @@ pub(crate) fn finish_operation(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn damaged_batch_member_never_displaces_an_intact_action() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let batch = uuid::Uuid::new_v4().to_string();
+        for i in 0..5 {
+            let path = point(
+                root,
+                i,
+                Kind::Debloat,
+                "applied",
+                &format!("2026-10-07T10:00:0{i}Z"),
+            );
+            if i >= 3 {
+                let file = path.join("journal.json");
+                let mut journal = platform::read_journal(&file).unwrap();
+                journal["batch_id"] = batch.clone().into();
+                platform::write_journal(&file, &journal).unwrap();
+                if i == 3 {
+                    fs::write(path.join("000-before.bin"), b"damage").unwrap();
+                }
+            }
+        }
+        assert!(prune(root, |_| {}).is_err());
+        assert_eq!(list(root).unwrap().len(), 5);
+        assert_eq!(
+            audit(root).unwrap().iter().filter(|r| r.verified).count(),
+            4
+        );
+    }
+
     #[test]
     fn retention_keeps_all_batch_members_and_retires_them_as_one_action() {
         let t = tempfile::tempdir().unwrap();

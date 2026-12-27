@@ -18,14 +18,14 @@ use bluestacks_debloat::{
 };
 use eframe::egui::{self, Color32, RichText};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender},
     time::Duration,
 };
 
 const ACCENT: Color32 = Color32::from_rgb(116, 208, 194);
-const MUTED: Color32 = Color32::from_rgb(156, 169, 190);
+const MUTED: Color32 = Color32::from_rgb(175, 188, 209);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Tab {
     Overview,
@@ -56,6 +56,7 @@ enum Reply {
     Network(network::Report),
     Backups(Vec<backup_cleanup::Record>),
     Done(String),
+    Saved(PathBuf),
     RootInfo(rooting::RootInfo),
     RootStatus(rooting::Verification),
     RootBackups(Vec<rooting::RootBackupInfo>),
@@ -63,6 +64,7 @@ enum Reply {
 enum Event {
     Log(String),
     Refreshed(Snapshot),
+    BackupList(Vec<backup_cleanup::Record>),
     Finished(Box<std::result::Result<Reply, String>>),
 }
 struct App {
@@ -79,6 +81,7 @@ struct App {
     applied: Option<action_bar::AppliedChanges>,
     scroll_to_preview: bool,
     packages: Vec<Package>,
+    package_counts: std::collections::BTreeMap<String, (usize, usize)>,
     scans: Vec<batch::InstanceScan>,
     batch_plan: Option<batch::BatchPlan>,
     batch_report: Option<batch::BatchReport>,
@@ -89,8 +92,12 @@ struct App {
     report: Option<network::Report>,
     backups: Vec<backup_cleanup::Record>,
     delete_backup: Option<PathBuf>,
+    restore_backup: Option<PathBuf>,
     backup_warning: Option<String>,
-    logs: Vec<String>,
+    saved_file: Option<PathBuf>,
+    logs: VecDeque<String>,
+    log_writer: Sender<String>,
+    startup: bool,
     error: Option<String>,
     status: String,
     busy: bool,
@@ -116,9 +123,19 @@ impl App {
         style.visuals.window_fill = Color32::from_rgb(25, 31, 42);
         style.visuals.selection.bg_fill = Color32::from_rgb(40, 96, 94);
         style.visuals.hyperlink_color = ACCENT;
-        style.spacing.item_spacing = egui::vec2(10.0, 10.0);
+        style.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(219, 227, 238);
+        style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(43, 53, 69);
+        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(55, 68, 85);
+        style.visuals.widgets.inactive.fg_stroke.color = Color32::from_rgb(227, 233, 243);
+        style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(53, 72, 87);
+        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        style.spacing.icon_width = 17.0;
+        style.spacing.icon_width_inner = 11.0;
         style.spacing.button_padding = egui::vec2(14.0, 9.0);
         style.wrap_mode = Some(egui::TextWrapMode::Wrap);
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(13.0));
         style
             .text_styles
             .insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
@@ -130,6 +147,7 @@ impl App {
             .insert(egui::TextStyle::Heading, egui::FontId::proportional(27.0));
         cc.egui_ctx.set_style_of(egui::Theme::Dark, style);
         let mut app = Self::blank(platform::state_dir());
+        // Keep changes disabled until the saved installation is revalidated.
         if let Ok(bytes) = std::fs::read(app.root.join("ui-preferences.json"))
             && let Ok(saved) = serde_json::from_slice::<Preferences>(&bytes)
         {
@@ -149,6 +167,7 @@ impl App {
     }
     fn blank(root: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
+        let log_writer = Self::activity_writer(root.join("logs"));
         Self {
             tab: Tab::Overview,
             snapshot: None,
@@ -163,6 +182,7 @@ impl App {
             applied: None,
             scroll_to_preview: false,
             packages: vec![],
+            package_counts: Default::default(),
             scans: vec![],
             batch_plan: None,
             batch_report: None,
@@ -173,8 +193,12 @@ impl App {
             report: None,
             backups: vec![],
             delete_backup: None,
+            restore_backup: None,
             backup_warning: None,
-            logs: vec![],
+            saved_file: None,
+            logs: VecDeque::new(),
+            log_writer,
+            startup: true,
             error: None,
             status: "Finding BlueStacks…".into(),
             busy: false,
@@ -217,6 +241,7 @@ impl App {
             return;
         }
         self.busy = true;
+        self.saved_file = None;
         self.error = None;
         self.status = label.into();
         let tx = self.tx.clone();
@@ -234,7 +259,15 @@ impl App {
             // A queue, host apply or root operation can start/stop players and
             // change allocations. Refresh off the UI thread, keeping the result
             // and reviewed selections intact when the snapshot is received.
-            if let Some(install) = install
+            if matches!(
+                &result,
+                Ok(Reply::Applied(_)
+                    | Reply::BatchApplied(_)
+                    | Reply::Packages(_)
+                    | Reply::Done(_)
+                    | Reply::RootStatus(_))
+                    | Err(_)
+            ) && let Some(install) = install
                 && let Ok(snapshot) = discovery::snapshot(install)
             {
                 let _ = tx.send(Event::Refreshed(snapshot));
@@ -243,27 +276,43 @@ impl App {
             ctx.request_repaint();
         });
     }
+    fn activity_writer(dir: PathBuf) -> Sender<String> {
+        use std::io::Write;
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut output: Option<(String, std::fs::File)> = None;
+            for line in rx {
+                let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+                if output.as_ref().is_none_or(|(day, _)| day != &date) {
+                    let _ = std::fs::create_dir_all(&dir);
+                    output = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(dir.join(format!("{date}.log")))
+                        .ok()
+                        .map(|file| (date, file));
+                }
+                if let Some((_, file)) = &mut output
+                    && writeln!(file, "{line}").is_err()
+                {
+                    output = None;
+                }
+            }
+        });
+        tx
+    }
     fn log(&mut self, text: String) {
         let text = format!("{}  {text}", chrono::Local::now().format("%H:%M:%S"));
-        self.logs.push(text.clone());
-        if self.logs.len() > 500 {
-            self.logs.remove(0);
+        let _ = self.log_writer.send(text.clone());
+        if self.logs.len() >= 500 {
+            self.logs.pop_front();
         }
-        let dir = self.root.join("logs");
-        if std::fs::create_dir_all(&dir).is_ok() {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join(format!("{}.log", chrono::Local::now().format("%Y-%m-%d"))))
-            {
-                let _ = writeln!(f, "{text}");
-            }
-        }
+        self.logs.push_back(text);
     }
     fn receive(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                Event::BackupList(records) => self.backups = records,
                 Event::Refreshed(snapshot) => self.snapshot = Some(snapshot),
                 Event::Log(s) => {
                     if s.starts_with(backup_cleanup::WARNING_PREFIX) {
@@ -312,8 +361,13 @@ impl App {
                                     self.conf_path =
                                         s.installation.data_dir.to_string_lossy().into();
                                     self.snapshot = Some(s);
-                                    self.refresh_backup_list();
+                                    self.root_info = None;
+                                    self.root_status = None;
+                                    self.report = None;
                                     self.clear_preview();
+                                    if self.tab == Tab::Backups {
+                                        self.status = "Recovery copies loaded".into();
+                                    }
                                     self.log("Installation inspected. No settings changed.".into());
                                 }
                                 Reply::Preview(p) => {
@@ -351,11 +405,10 @@ impl App {
                                         report,
                                         time: chrono::Local::now().format("%H:%M").to_string(),
                                     });
-                                    self.backups =
-                                        backup_cleanup::list(&self.root).unwrap_or_default();
+                                    self.invalidate_android();
                                 }
                                 Reply::Packages(p) => {
-                                    self.packages = Self::aggregate_packages(&p);
+                                    self.packages = self.aggregate_packages(&p);
                                     self.selected = self
                                         .packages
                                         .iter()
@@ -389,9 +442,18 @@ impl App {
                                     self.clear_preview();
                                     self.invalidate_android();
                                     self.batch_report = Some(report);
-                                    self.refresh_backup_list();
+                                    self.scroll_to_preview = true;
                                 }
-                                Reply::Network(r) => self.report = Some(r),
+                                Reply::Network(r) => {
+                                    self.status =
+                                        format!("Captured {} connections", r.connections.len());
+                                    self.report = Some(r);
+                                }
+                                Reply::Saved(path) => {
+                                    self.status = format!("Saved {}", path.display());
+                                    self.log(self.status.clone());
+                                    self.saved_file = Some(path);
+                                }
                                 Reply::Backups(b) => {
                                     if b.iter().all(|record| {
                                         record.problem.is_none()
@@ -408,15 +470,17 @@ impl App {
                                 Reply::Done(s) => {
                                     self.status = s.clone();
                                     self.log(s);
-                                    self.plan = None;
-                                    self.applied = None;
-                                    self.backups =
-                                        backup_cleanup::list(&self.root).unwrap_or_default();
+                                    self.clear_preview();
+                                    self.invalidate_android();
+                                    self.root_info = None;
                                 }
                             }
                         }
                         Err(e) => {
                             self.root_status = None;
+                            if self.snapshot.is_none() && self.tab != Tab::Backups {
+                                self.tab = Tab::Overview;
+                            }
                             self.log(format!("ERROR: {e}"));
                             self.status = "Action needs attention".into();
                             self.error = Some(e);
@@ -427,63 +491,53 @@ impl App {
         }
     }
     fn scan(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        let startup = std::mem::take(&mut self.startup);
+        let load_backups = self.tab == Tab::Backups;
+        self.clear_preview();
+        self.invalidate_android();
+        self.root_info = None;
+        self.root_status = None;
+        self.report = None;
+        self.snapshot = None;
         let install = self.install_path.clone();
         let conf = self.conf_path.clone();
         let root = self.root.clone();
-        self.job(
-            ctx,
-            "Inspecting installation and maintaining backups…",
-            move |tx| {
-                if let Err(error) = backup_cleanup::prune(&root, |s| {
+        self.job(ctx, "Looking for BlueStacks 5…", move |tx| {
+            if startup
+                && let Err(error) = backup_cleanup::prune(&root, |s| {
                     let _ = tx.send(Event::Log(s));
-                }) {
-                    let _ = tx.send(Event::Log(format!(
-                        "{} {error:#}",
-                        backup_cleanup::WARNING_PREFIX
-                    )));
-                }
-                let i = (!install.trim().is_empty()).then(|| PathBuf::from(install.trim()));
-                let c = (!conf.trim().is_empty()).then(|| PathBuf::from(conf.trim()));
-                Ok(Reply::Scanned(discovery::snapshot(discovery::select(
-                    i.as_deref(),
-                    c.as_deref(),
-                )?)?))
-            },
-        );
-    }
-    fn refresh_backup_list(&mut self) {
-        match backup_cleanup::list(&self.root) {
-            Ok(backups) => self.backups = backups,
-            Err(error) => {
-                let warning = format!("{} {error:#}", backup_cleanup::WARNING_PREFIX);
-                self.log(warning.clone());
-                self.backup_warning = Some(warning);
+                })
+            {
+                let _ = tx.send(Event::Log(format!(
+                    "{} {error:#}",
+                    backup_cleanup::WARNING_PREFIX
+                )));
             }
-        }
+            if load_backups {
+                let _ = tx.send(Event::BackupList(backup_cleanup::list(&root)?));
+            }
+            let i = (!install.trim().is_empty()).then(|| PathBuf::from(install.trim()));
+            let c = (!conf.trim().is_empty()).then(|| PathBuf::from(conf.trim()));
+            Ok(Reply::Scanned(discovery::snapshot(discovery::select(
+                i.as_deref(),
+                c.as_deref(),
+            )?)?))
+        });
     }
     fn install(&self) -> Option<Installation> {
         self.snapshot.as_ref().map(|s| s.installation.clone())
     }
-    fn preview_host(&mut self, ctx: &egui::Context, cloud: bool) {
+    fn preview_host(&mut self, ctx: &egui::Context) {
         if let Some(snapshot) = self.snapshot.clone() {
-            let instances = if cloud {
+            let instances = if self.tab == Tab::Cloud {
                 vec![self.instance.clone()]
             } else {
                 self.instances.iter().cloned().collect()
             };
-            let options = if cloud {
-                HostOptions {
-                    ads: false,
-                    telemetry: false,
-                    smart_downloads: false,
-                    cloud: true,
-                    remove_x: self.options.remove_x,
-                    remove_services: self.options.remove_services,
-                    ..HostOptions::default()
-                }
-            } else {
-                self.options.clone()
-            };
+            let options = self.host_options();
             self.job(
                 ctx,
                 "Preparing exact changes and checking files…",
@@ -511,104 +565,125 @@ impl App {
     fn overview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         Self::heading(
             ui,
-            "A quieter BlueStacks.",
-            "Keep the Android emulator. Choose what runs around it.",
+            "Overview",
+            "Clean up BlueStacks 5 and keep your games, saves and installed apps.",
         );
-        if let Some(s) = self.snapshot.clone() {
-            ui.horizontal_wrapped(|ui| {
-                for (label, value) in [
-                    ("BLUESTACKS", s.installation.version.clone()),
-                    ("ANDROID INSTANCES", s.instances.len().to_string()),
-                    (
-                        "YOUR PC",
-                        format!("{} threads / {} GB", s.cpu_count, s.ram_mb / 1024),
-                    ),
-                ] {
-                    egui::Frame::group(ui.style())
-                        .inner_margin(18.0)
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.set_min_width(140.0_f32.min(ui.available_width()));
-                                ui.label(RichText::new(label).size(11.0).color(MUTED));
-                                ui.add(
-                                    egui::Label::new(RichText::new(value).size(22.0).strong())
-                                        .wrap(),
-                                );
-                            });
-                        });
-                }
-            });
-            ui.add_space(18.0);
-            for (number, title, detail) in [
-                (
-                    "01",
-                    "Choose your instances",
-                    "Check the instances to clean up in Debloat & tune. The picker here starts one instance.",
-                ),
-                (
-                    "02",
-                    "Preview your changes",
-                    "Debloat & tune lists the exact settings before applying them.",
-                ),
-                (
-                    "03",
-                    "Apply the reviewed changes",
-                    "Host changes close BlueStacks. Android apps can start and close stopped instances one at a time.",
-                ),
-            ] {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(number).size(21.0).color(ACCENT));
-                    ui.vertical(|ui| {
-                        ui.strong(title);
-                        ui.label(RichText::new(detail).color(MUTED));
+        let mut next = None;
+        let mut start = false;
+        let mut stop = false;
+        if let Some(s) = &self.snapshot {
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(25, 43, 49))
+                .inner_margin(16.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(format!("BlueStacks {}  ·  {} found", s.installation.version, Self::instance_count(s.instances.len()))).color(ACCENT).strong());
+                    ui.heading("Start with recommended cleanup");
+                    ui.label("Reduce ads, turn off usage statistics and stop automatic game downloads. You can change the selection before applying.");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(!s.instances.is_empty(), egui::Button::new("Choose cleanup options").fill(Color32::from_rgb(35,100,91))).clicked() {
+                            next = Some(Tab::Host);
+                        }
+                        if ui.button("View backups").clicked() { next = Some(Tab::Backups); }
                     });
                 });
-                ui.add_space(5.0);
+            ui.add_space(8.0);
+            ui.strong("Before you apply");
+            ui.label("Review shows what will change. Save your game first. Applying PC settings closes every BlueStacks window and creates a recovery copy.");
+            ui.label(
+                RichText::new("Basic cleanup works without root or Android Debug Bridge (ADB).")
+                    .color(MUTED),
+            );
+            ui.add_space(8.0);
+            ui.separator();
+            if let Some(i) = s.instances.iter().find(|i| i.name == self.instance) {
+                let running = s
+                    .processes
+                    .iter()
+                    .any(|p| p.instance.as_ref() == Some(&i.name));
+                ui.strong(format!("{}  ·  {}", i.display_name, i.name));
+                ui.horizontal_wrapped(|ui| {
+                    start = ui
+                        .add_enabled(
+                            !running,
+                            egui::Button::new(if running {
+                                "Already running"
+                            } else {
+                                "Start this instance"
+                            }),
+                        )
+                        .clicked();
+                    stop = ui
+                        .button("Stop all BlueStacks windows")
+                        .on_hover_text(
+                            "Closes the player, manager and companion apps. Save your work first.",
+                        )
+                        .clicked();
+                });
+            } else {
+                ui.label("Create an instance in BlueStacks Multi-instance Manager, then refresh.");
             }
-            ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Choose debloat options").clicked() { self.tab = Tab::Host; self.plan = None;
-                                    self.applied = None; }
-                if ui.button("Start selected instance").clicked() { let install = s.installation.clone(); let name = self.instance.clone(); self.job(ctx, "Starting BlueStacks…", move |_| { discovery::launch(&install, &name)?; Ok(Reply::Done("BlueStacks is starting. Wait for the Android home screen before scanning apps.".into())) }); }
-                if ui.button("Stop BlueStacks").clicked() { let install = s.installation.clone(); self.job(ctx, "Stopping BlueStacks and its companions…", move |tx| { rooting::stop_players(&install, &mut |line| { let _ = tx.send(Event::Log(line)); })?; Ok(Reply::Done("BlueStacks and its companions are stopped.".into())) }); }
-            });
-            ui.add_space(18.0);
+            ui.add_space(8.0);
             egui::CollapsingHeader::new("Installation details").show(ui, |ui| {
-                ui.label(format!("Program: {}", s.installation.install_dir.display()));
-                ui.label(format!("Data: {}", s.installation.data_dir.display()));
+                ui.label(format!(
+                    "Program folder  {}",
+                    s.installation.install_dir.display()
+                ));
+                ui.label(format!(
+                    "Data folder  {}",
+                    s.installation.data_dir.display()
+                ));
+                ui.label(format!(
+                    "PC  ·  {} threads  ·  {} GB RAM",
+                    s.cpu_count,
+                    s.ram_mb / 1024
+                ));
                 for p in &s.processes {
                     ui.label(format!(
-                        "{} • PID {} • {} MB • {}",
+                        "{}  ·  PID {}  ·  {} MB  ·  {}",
                         p.name,
                         p.pid,
                         p.memory_mb,
-                        p.instance.as_deref().unwrap_or("helper / unknown instance")
+                        p.instance
+                            .as_deref()
+                            .unwrap_or("helper or unknown instance")
                     ));
                 }
             });
+        } else if self.busy {
+            ui.spinner();
+            ui.label("Looking for BlueStacks 5…");
         } else {
-            ui.label(
-                "Select custom paths below if automatic discovery could not find one installation.",
-            );
+            ui.label("Check that BlueStacks 5 is installed, or enter your folders below.");
         }
-        ui.add_space(12.0);
-        egui::CollapsingHeader::new("Custom installation paths").show(ui, |ui| {
-            ui.label("Program folder (contains HD-Player.exe)");
-            ui.text_edit_singleline(&mut self.install_path);
-            ui.label("Data folder (contains bluestacks.conf)");
-            ui.text_edit_singleline(&mut self.conf_path);
-            if ui.button("Inspect these folders").clicked() {
-                self.snapshot = None;
-                self.plan = None;
-                self.applied = None;
-                self.scan(ctx);
-            }
-            if ui.button("Detect from registry again").clicked() {
-                self.install_path.clear();
-                self.conf_path.clear();
-                self.snapshot = None;
-                self.plan = None;
-                self.applied = None;
+        if let Some(tab) = next {
+            self.choose_tab(tab, ctx);
+        } else if start && let Some(install) = self.install() {
+            let name = self.instance.clone();
+            self.job(ctx, "Starting BlueStacks…", move |_| {
+                discovery::launch(&install, &name)?;
+                Ok(Reply::Done("BlueStacks is starting. Wait for the Android home screen before scanning apps.".into()))
+            });
+        } else if stop && let Some(install) = self.install() {
+            self.job(ctx, "Stopping BlueStacks and its companions…", move |tx| {
+                rooting::stop_players(&install, &mut |line| {
+                    let _ = tx.send(Event::Log(line));
+                })?;
+                Ok(Reply::Done(
+                    "BlueStacks and its companions are stopped.".into(),
+                ))
+            });
+        }
+        if ui.small_button("Find BlueStacks again").clicked() {
+            self.install_path.clear();
+            self.conf_path.clear();
+            self.scan(ctx);
+        }
+        egui::CollapsingHeader::new("Custom installation folders").show(ui, |ui| {
+            ui.label("Program folder containing HD-Player.exe");
+            ui.add(egui::TextEdit::singleline(&mut self.install_path).desired_width(f32::INFINITY));
+            ui.label("Data folder containing bluestacks.conf");
+            ui.add(egui::TextEdit::singleline(&mut self.conf_path).desired_width(f32::INFINITY));
+            if ui.button("Check these folders").clicked() {
                 self.scan(ctx);
             }
         });
@@ -616,22 +691,24 @@ impl App {
     fn cloud(&mut self, ui: &mut egui::Ui) {
         Self::heading(
             ui,
-            "Keep local. Remove the cloud.",
-            "Remove BlueStacks X separately from your Android emulator.",
+            "BlueStacks X",
+            "Remove optional cloud apps from this PC. The local App Player, games and saves stay installed.",
         );
-        egui::Frame::group(ui.style()).inner_margin(18.0).show(ui, |ui| {
-            if ui.checkbox(&mut self.options.remove_x, "Remove BlueStacks X / Store").changed() { self.plan = None;
-                                    self.applied = None; }
-            ui.label(RichText::new("Removes its active folder, matching startup entries, registrations and shortcuts. Turns off the emulator's cloud, rewards and AI integrations.").color(MUTED));
-            ui.add_space(8.0); if ui.checkbox(&mut self.options.remove_services, "Also remove the separate BlueStacks Services app").changed() { self.plan = None;
-                                    self.applied = None; }
-            ui.label(RichText::new("The cloud companion app is separate from the emulator's VM services and drivers.").color(MUTED));
+        let mut changed = false;
+        egui::Frame::group(ui.style()).inner_margin(16.0).show(ui, |ui| {
+            changed |= ui.checkbox(&mut self.options.remove_x, "Remove BlueStacks X / Store").changed();
+            ui.label(RichText::new("Removes its shortcuts and startup entries, and disables cloud, rewards and AI integrations.").color(MUTED));
+            ui.add_space(6.0);
+            changed |= ui.checkbox(&mut self.options.remove_services, "Remove the BlueStacks Services companion").changed();
+            ui.label(RichText::new("The emulator keeps the system services and drivers it needs to run.").color(MUTED));
         });
+        if changed {
+            self.maximum_selected = false;
+            self.clear_preview();
+        }
         ui.add_space(12.0);
-        ui.strong("Your local emulator stays installed");
-        ui.label("The App Player, Multi-instance Manager, Android disks, games and saves remain available. Launch the emulator from this app or its BlueStacks 5 shortcut.");
-        ui.label(RichText::new("Recovery copies keep the original cloud folders on the same drive. Removal stops active components but initially does not reclaim their disk space. Updates can reinstall them.").color(MUTED));
-        ui.add_space(12.0);
+        ui.strong("Where the files go");
+        ui.label("The original folders stay on the same drive as recovery copies. You can restore them from Backups & restore. Updates may reinstall these apps.");
         self.preview_details(ui);
     }
     fn network(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -650,44 +727,52 @@ impl App {
                     move |_| Ok(Reply::Network(network::report(&install)?)),
                 );
             }
-            if ui.button("Export report").clicked()
-                && let Some(install) = self.install()
+            if ui
+                .add_enabled(
+                    self.report.is_some(),
+                    egui::Button::new("Save this snapshot"),
+                )
+                .clicked()
+                && let Some(report) = self.report.clone()
             {
+                let root = self.root.clone();
                 self.job(ctx, "Saving network report…", move |_| {
-                    Ok(Reply::Done(format!(
-                        "Network report: {}",
-                        network::export(&install)?.display()
-                    )))
+                    Ok(Reply::Saved(network::export_report(&report, &root)?))
                 });
             }
         });
         if let Some(r) = &self.report {
-            ui.label(RichText::new(&r.explanation).color(MUTED));
-            ui.label(format!(
-                "Captured {} • {} TCP connection(s)",
-                r.sampled_at,
-                r.connections.len()
-            ));
-            egui::ScrollArea::vertical()
-                .id_salt("connections")
-                .max_height(210.0)
-                .show(ui, |ui| {
-                    egui::Grid::new("tcp")
-                        .striped(true)
-                        .min_col_width(35.0)
-                        .show(ui, |ui| {
-                            ui.strong("PID");
-                            ui.strong("Remote IP");
-                            ui.strong("Port");
-                            ui.end_row();
-                            for c in &r.connections {
-                                ui.label(c.pid.to_string());
-                                ui.monospace(&c.remote_ip);
-                                ui.label(c.remote_port.to_string());
-                                ui.end_row();
-                            }
-                        });
+            let time = chrono::DateTime::parse_from_rfc3339(&r.sampled_at)
+                .map(|dt| {
+                    dt.with_timezone(&chrono::Local)
+                        .format("%H:%M:%S")
+                        .to_string()
+                })
+                .unwrap_or_else(|_| r.sampled_at.clone());
+            ui.strong(format!("{} TCP connections at {time}", r.connections.len()));
+            if !r.connections.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.monospace("Process ID");
+                    ui.monospace("Remote address and port");
                 });
+                let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+                egui::ScrollArea::both()
+                    .id_salt("connections")
+                    .max_height(172.0)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, row_height, r.connections.len(), |ui, rows| {
+                        for c in &r.connections[rows] {
+                            let address = if c.remote_ip.contains(':') {
+                                format!("[{}]", c.remote_ip)
+                            } else {
+                                c.remote_ip.clone()
+                            };
+                            let row = format!("{:<12}{address}:{}", c.pid, c.remote_port);
+                            ui.add(egui::Label::new(RichText::new(row).monospace()).extend());
+                        }
+                    });
+            }
+            ui.label(RichText::new(&r.explanation).small().color(MUTED));
             egui::CollapsingHeader::new("Domains in recent BlueStacks logs").show(ui, |ui| {
                 for d in &r.log_domains {
                     ui.monospace(d);
@@ -733,7 +818,9 @@ impl App {
         self.preview_details(ui);
     }
     fn preview_details(&mut self, ui: &mut egui::Ui) {
-        self.android_results(ui);
+        if self.tab == Tab::Android {
+            self.android_results(ui);
+        }
         if let Some(applied) = &self.applied
             && !applied.report.issues.is_empty()
         {
@@ -758,7 +845,13 @@ impl App {
                 heading.scroll_to_me(Some(egui::Align::Min));
                 self.scroll_to_preview = false;
             }
-            ui.label("This review has made no changes. Apply using the fixed bottom bar.");
+            if !plan.operations.is_empty() {
+                if self.needs_adb_setup() {
+                    ui.label("Enable local access for Android tools only. Your cleanup choices will stay separate.");
+                } else if plan.guest.is_none() {
+                    ui.label("Save your game first. Apply closes all BlueStacks windows and saves a recovery copy.");
+                }
+            }
             if !plan.issues.is_empty() {
                 ui.strong("Unavailable options will be skipped; other changes can still apply.");
                 for issue in &plan.issues {
@@ -771,21 +864,45 @@ impl App {
                     );
                 }
             }
-            for op in &plan.operations {
-                ui.label(RichText::new(&op.label).color(ACCENT));
-                ui.collapsing(format!("Details: {}", op.label), |ui| {
-                    if let Target::Config { edits, .. } = &op.target {
-                        for e in edits {
-                            ui.monospace(format!("{}: {} → {}", e.key, e.before, e.after));
+            for (index, op) in plan.operations.iter().enumerate() {
+                let title = match &op.target {
+                    Target::Directory { path, .. } => format!(
+                        "Move {} to recovery",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    Target::RegistryTree { key, .. } => format!(
+                        "Remove registration for {}",
+                        key.rsplit('\\').next().unwrap_or(key)
+                    ),
+                    _ => op.label.clone(),
+                };
+                egui::CollapsingHeader::new(RichText::new(title).color(ACCENT))
+                    .id_salt(("change", &op.label, index))
+                    .show(ui, |ui| match &op.target {
+                        Target::Config { edits, .. } => {
+                            for edit in edits {
+                                ui.monospace(format!(
+                                    "{}   {} → {}",
+                                    edit.key, edit.before, edit.after
+                                ));
+                            }
                         }
-                    } else {
-                        ui.label(
-                            RichText::new(format!("{:?}", op.target))
-                                .small()
-                                .color(MUTED),
-                        );
-                    }
-                });
+                        Target::File { path } | Target::Directory { path, .. } => {
+                            ui.monospace(path.display().to_string());
+                        }
+                        Target::RegistryTree { key, .. } => {
+                            ui.monospace(key);
+                        }
+                        Target::Registry(reg) => {
+                            ui.monospace(format!("{}\\{}", reg.key, reg.name));
+                        }
+                        Target::RootModule => {
+                            ui.label("Android network settings for this instance");
+                        }
+                        Target::Package { name } | Target::Setting { name } => {
+                            ui.monospace(name);
+                        }
+                    });
             }
             for note in &plan.notes {
                 ui.label(RichText::new(note).small().color(MUTED));

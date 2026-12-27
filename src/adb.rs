@@ -30,7 +30,7 @@ pub struct Package {
 const REVIEWED_PACKAGES: &[(&str, &str, bool)] = &[
     (
         "gg.now.ads.service",
-        "BlueStacks ad presentation service",
+        "Android ad service. Windows title bar offers are separate.",
         true,
     ),
     ("com.uncube.gamevantage", "BlueStacks gameplay ads", true),
@@ -563,8 +563,10 @@ impl Client {
     pub fn package_state(&self, name: &str) -> Result<u8> {
         ensure!(valid_package(name), "Invalid package name");
         let dump = self.idempotent_shell(&format!("dumpsys package {}", quote(name)))?;
-        let re = regex::Regex::new(r"User 0: [^\n]*\benabled=(\d+)")?;
-        let caps = re
+        static STATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?m)^\s*User 0: [^\n]*\benabled=(\d+)\b").unwrap()
+        });
+        let caps = STATE
             .captures(&dump)
             .context("Package is absent or its enabled state cannot be read")?;
         let value = caps[1].parse()?;
@@ -592,12 +594,17 @@ impl Client {
     }
     pub fn candidates(&self) -> Result<Vec<Package>> {
         let installed = self.idempotent_shell("pm list packages --user 0")?;
+        let installed = installed
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("package:"))
+            .collect::<std::collections::BTreeSet<_>>();
+        ensure!(
+            !installed.is_empty(),
+            "Android returned no installed packages. Wait for the home screen and scan again."
+        );
         let mut result = Vec::new();
         for &(name, reason, recommended) in REVIEWED_PACKAGES {
-            if installed
-                .lines()
-                .any(|l| l.trim() == format!("package:{name}"))
-            {
+            if installed.contains(name) {
                 result.push(Package {
                     name: name.into(),
                     enabled: self.package_state(name)?,

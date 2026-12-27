@@ -8,6 +8,8 @@ Preview commands return the plan and any unavailable options. Apply returns one 
 
 ```powershell
 .\BluestacksDebloat.exe scan
+.\BluestacksDebloat.exe --instance Pie64 host --no-defaults --hide-title-bar-offers
+.\BluestacksDebloat.exe --instance Pie64 host --no-defaults --enable-adb
 .\BluestacksDebloat.exe --instance Pie64 host --maximum
 .\BluestacksDebloat.exe --instance Pie64 host --keep-features --apply
 .\BluestacksDebloat.exe --instance Pie64 host --remove-x --remove-services --apply
@@ -40,7 +42,9 @@ Explicit package names outside the reviewed candidate list are reported as skipp
 
 Completed recovery points are automatically limited to the newest three recovery actions after changes; every per-instance copy from one Android batch counts together. `cleanup-backups` runs that same fixed rule explicitly. `delete-backup 'C:\...\OPERATION'` permanently deletes one completed point; these two explicit cleanup commands do not use `--apply`. Unfinished and damaged recovery is reported and protected as described in the [runbook](RUNBOOK.md).
 
-`host --maximum` selects the host stage, including BlueStacks-only hosts filtering and a high FPS limit. It preserves CPU/RAM and never silently roots Android. Apply guest and root-network changes separately while the selected instance is running.
+`host` includes the three recommended cleanup choices unless you pass `--no-defaults`. To edit only the optional title bar request, preview `host --no-defaults --hide-title-bar-offers` before adding `--apply`. This affects every instance and invalidates the player signature. A player with an unknown or ambiguous request path is skipped. For local Android tools alone use `host --no-defaults --enable-adb`. The app checks both ADB flags and keeps remote access disabled. The CLI rejects `--no-defaults` combined with `--maximum`.
+
+`host --maximum` selects the host stage, including BlueStacks-only hosts filtering, title bar offers, feature persistence and a high FPS limit. It preserves CPU/RAM and never silently roots Android. Apply guest and root-network changes separately while the selected instance is running.
 
 `root install --repair --apply` performs the full repair pipeline even when root already works. `root full-unroot --apply` restores every original shared master and the shared player; read the [rooting guide](ROOTING.md) first.
 

@@ -1,5 +1,113 @@
 use super::*;
 
+#[test]
+fn saved_text_zoom_does_not_push_the_action_bar_below_the_screen() {
+    for monitor in [egui::vec2(1366.0, 768.0), egui::vec2(1920.0, 1080.0)] {
+        for zoom in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let size = responsive::initial_size(monitor / zoom, zoom);
+            assert!(size.y * zoom <= monitor.y - 89.0);
+            assert!(size.x * zoom <= 1121.0);
+        }
+    }
+}
+
+#[test]
+fn android_setup_and_cloud_review_cannot_include_unrelated_preset_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::blank(dir.path().into());
+    let mut snapshot = runtime_snapshot(dir.path());
+    snapshot.adb_enabled = false;
+    app.snapshot = Some(snapshot);
+    app.options = HostOptions::maximum();
+    app.tab = Tab::Android;
+    assert!(app.review_blocker().is_some());
+    app.instances.insert("Pie64".into());
+    assert!(app.needs_adb_setup());
+    assert!(app.review_blocker().is_none());
+    assert_eq!(
+        app.host_options(),
+        HostOptions {
+            enable_adb: true,
+            ..HostOptions::empty()
+        }
+    );
+    app.snapshot.as_mut().unwrap().adb_enabled = true;
+    assert!(!app.needs_adb_setup());
+    assert!(
+        app.review_blocker().is_some(),
+        "An Android scan must precede Review"
+    );
+    app.tab = Tab::Cloud;
+    app.instance = "Pie64".into();
+    app.options.remove_x = false;
+    assert_eq!(
+        app.host_options(),
+        HostOptions {
+            remove_services: true,
+            ..HostOptions::empty()
+        }
+    );
+    app.options.remove_services = false;
+    assert!(app.review_blocker().is_some());
+    app.tab = Tab::Network;
+    assert!(app.review_blocker().is_some());
+    app.root_isolate = true;
+    assert!(app.review_blocker().is_none());
+}
+
+#[test]
+fn changes_of_page_forget_pending_review_and_restore_confirmations() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::blank(dir.path().into());
+    let snapshot = runtime_snapshot(dir.path());
+    app.plan = Some(Plan {
+        installation: snapshot.installation.clone(),
+        guest: None,
+        title: "old".into(),
+        operations: vec![],
+        issues: vec![],
+        notes: vec![],
+        atomic_groups: vec![],
+    });
+    app.snapshot = Some(snapshot);
+    app.restore_backup = Some(dir.path().join("previous"));
+    app.delete_backup = Some(dir.path().join("previous"));
+    app.saved_file = Some(dir.path().join("report"));
+    app.choose_tab(Tab::Host, &egui::Context::default());
+    assert!(app.plan.is_none() && app.delete_backup.is_none() && app.restore_backup.is_none());
+    assert!(app.saved_file.is_none());
+    app.busy = true;
+    app.choose_tab(Tab::Network, &egui::Context::default());
+    assert_eq!(app.tab, Tab::Host);
+}
+
+#[test]
+fn package_counts_follow_scan_results_and_clear_on_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::blank(dir.path().into());
+    let scans = [0, 3].map(|enabled| batch::InstanceScan {
+        instance: format!("Pie64_{enabled}"),
+        guest: None,
+        error: None,
+        snapshot: None,
+        packages: vec![Package {
+            name: "gg.now.ads.service".into(),
+            enabled,
+            reason: "Ads".into(),
+            recommended: true,
+        }],
+    });
+    app.tx
+        .send(Event::Finished(Box::new(Ok(Reply::Packages(scans.into())))))
+        .unwrap();
+    app.receive();
+    assert_eq!(app.packages.len(), 1);
+    assert_eq!(app.package_counts["gg.now.ads.service"], (2, 1));
+    assert!(app.selected.contains("gg.now.ads.service"));
+    app.invalidate_android();
+    assert!(app.package_counts.is_empty() && app.selected.is_empty() && app.scans.is_empty());
+}
+
 fn runtime_snapshot(root: &std::path::Path) -> Snapshot {
     Snapshot {
         installation: Installation {
@@ -29,6 +137,7 @@ fn runtime_snapshot(root: &std::path::Path) -> Snapshot {
         cpu_count: 16,
         ram_mb: 32768,
         admin: true,
+        adb_enabled: true,
     }
 }
 
@@ -110,6 +219,7 @@ fn all_tabs_survive_repeated_layouts_at_supported_sizes_and_text_scales() {
         cpu_count: 16,
         ram_mb: 32768,
         admin: true,
+        adb_enabled: true,
     });
     app.root_info = Some(rooting::RootInfo {
         installation: install,

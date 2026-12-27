@@ -30,7 +30,10 @@ Magisk module ID: `bluestacks_debloat`, stored in `/data/adb/modules/bluestacks_
 
 Launcher isolation owns only the `BSD_LAUNCHER_V1` iptables/ip6tables chains. It derives the UID for `com.uncube.launcher3`, rejects privileged/shared UIDs, preserves loopback and the local host bridge, and rejects other traffic from that UID. The script recalculates the UID at boot. Unrelated firewall chains remain intact. Launcher search, remote recommendations and online Store functions are unavailable while isolated; installed apps can still launch.
 
-## Optional binary patch
+## Optional player edits
+
+**Hide title bar offers** disables the Windows player's request for downloaded title bar icons. It hides Play & Win and Get Prime on tested builds and may hide other downloaded shortcuts. It leaves the Android Store page, installed packages and membership status alone. This option is off in Recommended and on in Maximum. It changes three bytes in one validated request path and invalidates the player signature. Unknown or ambiguous builds are skipped. When both title bar and feature persistence edits are selected, they share one player recovery copy.
+
 
 **Keep these choices after restart**, included in Maximum, stops the player's remote configuration-refresh request from overwriting selected local feature flags. It requires one exact NUL-terminated endpoint in a mapped PE data section and an executable RIP-relative reference. Only three bytes of that endpoint change, with the original player saved in recovery. This disables that configuration-refresh route for all instances and changes the player's signature; it does not make `bluestacks.conf` read-only or block shared cloud domains. BlueStacks updates may replace the patch. Restore its recovery copy to re-enable remote refresh.
 

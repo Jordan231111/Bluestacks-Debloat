@@ -8,6 +8,15 @@ pub(super) const TABS: &[(Tab, &str)] = &[
     (Tab::Root, "Root BlueStacks"),
     (Tab::Backups, "Backups & restore"),
 ];
+
+// InnerSize uses zoomed egui points. A saved text preference should enlarge
+// the content without also growing the window beyond the Windows work area.
+pub(super) fn initial_size(monitor: egui::Vec2, zoom: f32) -> egui::Vec2 {
+    let margin = egui::vec2(32.0, 90.0) / zoom;
+    (egui::vec2(1120.0, 820.0) / zoom)
+        .min(monitor - margin)
+        .max(egui::vec2(300.0, 260.0))
+}
 impl App {
     fn text_size_picker(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, compact: bool) {
         egui::ComboBox::from_id_salt("text_size")
@@ -34,8 +43,15 @@ impl App {
             .response
             .on_hover_text("Text size");
     }
-    fn choose_tab(&mut self, tab: Tab, ctx: &egui::Context) {
+    pub(super) fn choose_tab(&mut self, tab: Tab, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
         if self.tab != tab {
+            self.saved_file = None;
+            self.delete_backup = None;
+            self.restore_backup = None;
+            self.status = "Ready".into();
             self.clear_preview();
             self.error = None;
         }
@@ -43,7 +59,7 @@ impl App {
         if tab == Tab::Backups {
             let root = self.root.clone();
             self.job(ctx, "Reading backups…", move |_| {
-                Ok(Reply::Backups(backup_cleanup::audit(&root)?))
+                Ok(Reply::Backups(backup_cleanup::list(&root)?))
             });
         }
     }
@@ -74,6 +90,7 @@ impl App {
             // and package choices for the multi-instance cleanup selection.
             self.root_info = None;
             self.root_status = None;
+            self.root_repair = false;
         }
     }
     pub(super) fn render(&mut self, ui: &mut egui::Ui) {
@@ -86,8 +103,7 @@ impl App {
         if !self.layout_initialized
             && let Some(m) = ctx.input(|i| i.viewport().monitor_size)
         {
-            let size = egui::vec2(1120.0, 820.0)
-                .min((m - egui::vec2(32.0, 90.0)).max(egui::vec2(300.0, 260.0)));
+            let size = initial_size(m, self.text_scale);
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
             self.layout_initialized = true;
         }
@@ -98,42 +114,45 @@ impl App {
             }
         }
         let narrow = ctx.content_rect().width() < 930.0;
+        let short = ctx.content_rect().height() < 360.0;
         egui::Panel::top("top").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("B")
-                        .size(if narrow { 22.0 } else { 26.0 })
-                        .strong()
-                        .color(ACCENT),
-                );
-                ui.label(
-                    RichText::new("BlueStacks Debloat")
-                        .size(if narrow { 18.0 } else { 21.0 })
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
-                        .small()
-                        .color(MUTED),
-                );
-                if platform::is_admin() {
+            if !short || !narrow {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("B")
+                            .size(if narrow { 22.0 } else { 26.0 })
+                            .strong()
+                            .color(ACCENT),
+                    );
+                    ui.label(
+                        RichText::new("BlueStacks Debloat")
+                            .size(if narrow { 18.0 } else { 21.0 })
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                            .small()
+                            .color(MUTED),
+                    );
+                    if platform::is_admin() {
+                        if !narrow {
+                            ui.label(RichText::new("Administrator").small().color(ACCENT));
+                        }
+                    } else if ui
+                        .add_enabled(!self.busy, egui::Button::new("Restart as administrator"))
+                        .clicked()
+                    {
+                        self.save_preferences();
+                        match platform::elevate() {
+                            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(e) => self.error = Some(e.to_string()),
+                        }
+                    }
                     if !narrow {
-                        ui.label(RichText::new("Administrator").small().color(ACCENT));
+                        self.text_size_picker(ui, ctx, false);
                     }
-                } else if ui
-                    .add_enabled(!self.busy, egui::Button::new("Restart as administrator"))
-                    .clicked()
-                {
-                    self.save_preferences();
-                    match platform::elevate() {
-                        Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                        Err(e) => self.error = Some(e.to_string()),
-                    }
-                }
-                if !narrow {
-                    self.text_size_picker(ui, ctx, false);
-                }
-            });
+                });
+            }
             if narrow {
                 ui.add_enabled_ui(!self.busy, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -150,11 +169,11 @@ impl App {
                             self.choose_tab(next, ctx);
                         }
                         self.text_size_picker(ui, ctx, true);
-                        if matches!(self.tab, Tab::Host | Tab::Android) {
+                        if !short && matches!(self.tab, Tab::Host | Tab::Android) {
                             ui.label(
                                 RichText::new(format!("{} selected", self.instances.len())).small(),
                             );
-                        } else {
+                        } else if matches!(self.tab, Tab::Network | Tab::Overview | Tab::Root) {
                             self.instance_picker(ui);
                         }
                     });
@@ -232,11 +251,11 @@ impl App {
                                         .small()
                                         .color(MUTED),
                                 );
-                            } else {
+                            } else if !matches!(self.tab, Tab::Cloud | Tab::Backups) {
                                 ui.label(RichText::new("ANDROID INSTANCE").size(11.0).color(MUTED));
                                 self.instance_picker(ui);
                             }
-                            if !matches!(self.tab, Tab::Host | Tab::Android)
+                            if matches!(self.tab, Tab::Network | Tab::Overview | Tab::Root)
                                 && let Some(i) = self.snapshot.as_ref().and_then(|s| {
                                     s.instances.iter().find(|i| i.name == self.instance)
                                 })
@@ -252,9 +271,22 @@ impl App {
                                 self.root_status = None;
                                 self.scan(ctx);
                             }
-                            ui.label(
-                                RichText::new("Preview first.\nRestore when needed.").color(MUTED),
-                            );
+                            if let Some(s) = &self.snapshot {
+                                ui.label(
+                                    RichText::new(format!("BlueStacks {}", s.installation.version))
+                                        .small()
+                                        .color(MUTED),
+                                );
+                                ui.label(
+                                    RichText::new(if s.adb_enabled {
+                                        "Android tools on"
+                                    } else {
+                                        "Android tools off"
+                                    })
+                                    .small()
+                                    .color(if s.adb_enabled { ACCENT } else { MUTED }),
+                                );
+                            }
                         });
                     });
                 });
@@ -265,11 +297,23 @@ impl App {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_max_width(ui.available_width());
+                    if let Some(path) = &self.saved_file {
+                        let mut dismiss = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(ACCENT, format!("Saved {}",path.file_name().unwrap_or_default().to_string_lossy()));
+                            if ui.small_button("Open folder").clicked() && let Some(dir) = path.parent()
+                                && let Err(error) = platform::open_folder(dir) {
+                                self.error = Some(format!("{error:#}"));
+                            }
+                            dismiss = ui.small_button("Dismiss").clicked();
+                        });
+                        if dismiss { self.saved_file = None; }
+                    }
                     if self.backup_warning.is_some() {
                         egui::Frame::group(ui.style()).inner_margin(10.0).show(ui, |ui| {
                             ui.label(RichText::new("Backup cleanup needs attention").color(Color32::from_rgb(255, 196, 119)));
                             ui.label("A recovery point was kept because it needs inspection. Open Backups & restore for details.");
-                            if ui.button("Inspect backups").clicked() { self.choose_tab(Tab::Backups, ctx); }
+                            if ui.add_enabled(!self.busy, egui::Button::new("Inspect backups")).clicked() { self.choose_tab(Tab::Backups, ctx); }
                         });
                     }
                     if let Some(error) = self.error.clone() {
@@ -287,6 +331,14 @@ impl App {
                                 }
                             });
                         ui.add_space(10.0);
+                    }
+                    if self.snapshot.is_none() && !matches!(self.tab, Tab::Overview | Tab::Backups) {
+                        ui.heading("Find BlueStacks 5");
+                        ui.label("Open Overview to check the program and data folders.");
+                        if ui.add_enabled(!self.busy, egui::Button::new("Open Overview")).clicked() {
+                            self.choose_tab(Tab::Overview, ctx);
+                        }
+                        return;
                     }
                     ui.add_enabled_ui(!self.busy, |ui| match self.tab {
                         Tab::Overview => self.overview(ui, ctx),

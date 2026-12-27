@@ -135,7 +135,15 @@ impl ApplyReport {
         } else if self.applied == 0 {
             "No changes needed; selected values are verified.".into()
         } else {
-            format!("{} changes applied and verified.", self.applied)
+            format!(
+                "{} {} applied and verified.",
+                self.applied,
+                if self.applied == 1 {
+                    "change"
+                } else {
+                    "changes"
+                }
+            )
         }
     }
 }
@@ -203,7 +211,7 @@ impl Backend {
             guest: guest.map(Client::reconnect).transpose()?,
         })
     }
-    fn adb(&self) -> Result<&Client> {
+    pub(crate) fn adb(&self) -> Result<&Client> {
         self.guest
             .as_ref()
             .context("This backup requires its Android instance running with ADB enabled")
@@ -250,12 +258,6 @@ impl Backend {
         }
     }
     fn write_checked(&self, target: &Target, before: &Value, after: &Value) -> Result<()> {
-        if self.read(target)? != *before {
-            return Err(platform::WriteConflict(
-                "Target changed before writing; its newer value was preserved".into(),
-            )
-            .into());
-        }
         if let (Target::Config { path, .. } | Target::File { path }, Value::Bytes(bytes)) =
             (target, after)
         {
@@ -264,8 +266,16 @@ impl Backend {
                 Value::Missing => None,
                 _ => bail!("Invalid previous file state"),
             };
+            // This checks the current bytes both before staging and immediately
+            // before replacement, including retries after sharing conflicts.
             platform::atomic_write_checked(path, expected, bytes)
         } else {
+            if self.read(target)? != *before {
+                return Err(platform::WriteConflict(
+                    "Target changed before writing; its newer value was preserved".into(),
+                )
+                .into());
+            }
             self.write(target, after)
         }
     }
@@ -463,16 +473,42 @@ fn write_tree(machine: bool, view32: bool, path: &str, v: &Value) -> Result<()> 
     let (parent, leaf) = path
         .rsplit_once('\\')
         .context("Registry path has no parent")?;
-    let (root, _) =
-        hive(machine).create_subkey_with_flags(parent, KEY_ALL_ACCESS | view(view32))?;
-    if root.open_subkey(leaf).is_ok() {
-        root.delete_subkey_all(leaf)?;
-    }
+    ensure!(
+        !leaf.is_empty() && !path.contains('\0'),
+        "Invalid registry key"
+    );
+    let hive = hive(machine);
     match v {
-        Value::Missing => {}
-        Value::Bytes(b) => restore_tree(&root.create_subkey(leaf)?.0, &serde_json::from_slice(b)?)?,
+        Value::Missing => {
+            // App Player is x64. Pass the full name for the native view so
+            // deleting a child does not demand full control of SOFTWARE\Classes.
+            let result = if view32 {
+                let parent = hive
+                    .open_subkey_with_flags(parent, KEY_READ | view(true))
+                    .with_context(|| format!("Open 32-bit registry parent {parent}"))?;
+                parent.delete_subkey_all(leaf)
+            } else {
+                hive.delete_subkey_all(path)
+            };
+            if let Err(error) = result
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error).with_context(|| format!("Remove registry key {path}"));
+            }
+        }
+        Value::Bytes(bytes) => {
+            let tree: Tree = serde_json::from_slice(bytes)?;
+            let (key, disposition) = hive
+                .create_subkey_with_flags(path, KEY_WRITE | view(view32))
+                .with_context(|| format!("Restore registry key {path}"))?;
+            ensure!(
+                disposition == REG_CREATED_NEW_KEY,
+                "Registry key reappeared before restore: {path}"
+            );
+            restore_tree(&key, &tree)?;
+        }
         _ => bail!("Invalid registry tree"),
-    };
+    }
     Ok(())
 }
 
@@ -480,6 +516,7 @@ pub fn tree_hash(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     let mut paths = vec![path.to_owned()];
+    let mut buffer = [0u8; 65536];
     let base = platform::absolute(path)?;
     while let Some(dir) = paths.pop() {
         let meta = fs::symlink_metadata(&dir)?;
@@ -489,7 +526,7 @@ pub fn tree_hash(path: &Path) -> Result<String> {
             dir.display()
         );
         let mut entries = fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
-        entries.sort_by_key(|e| e.file_name());
+        entries.sort_by_cached_key(|e| e.file_name());
         for e in entries {
             let p = e.path();
             let m = fs::symlink_metadata(&p)?;
@@ -505,13 +542,12 @@ pub fn tree_hash(path: &Path) -> Result<String> {
                 paths.push(p);
             } else {
                 let mut f = fs::File::open(p)?;
-                let mut b = [0u8; 65536];
                 loop {
-                    let n = f.read(&mut b)?;
+                    let n = f.read(&mut buffer)?;
                     if n == 0 {
                         break;
                     }
-                    hash.update(&b[..n]);
+                    hash.update(&buffer[..n]);
                 }
             }
         }
@@ -645,6 +681,10 @@ pub fn restore(dir: &Path, root: &Path, mut log: impl FnMut(String)) -> Result<(
         "This recovery point is being deleted and cannot be restored"
     );
     crate::backup_cleanup::verify_locked(root, dir)?;
+    if journal.status == "restored" {
+        log("This recovery copy was already restored. No changes needed.".into());
+        return Ok(());
+    }
     if journal.guest.is_none() {
         platform::require_admin()?;
         let cloud_paths = journal
@@ -680,6 +720,35 @@ pub fn backups(root: &Path) -> Result<Vec<BackupInfo>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn registry_tree_round_trip_preserves_siblings_and_refuses_reappearing_keys() {
+        let root = format!(r"SOFTWARE\BluestacksDebloat-test-{}", uuid::Uuid::new_v4());
+        let path = format!(r"{root}\Store");
+        let (parent, _) = hive(false).create_subkey(&root).unwrap();
+        parent.set_value("sibling", &42u32).unwrap();
+        for view32 in [false, true] {
+            let (k, _) = hive(false)
+                .create_subkey_with_flags(&path, KEY_WRITE | view(view32))
+                .unwrap();
+            k.create_subkey("child")
+                .unwrap()
+                .0
+                .set_value("value", &"test")
+                .unwrap();
+            drop(k);
+            let before = read_tree(false, view32, &path).unwrap();
+            write_tree(false, view32, &path, &Value::Missing).unwrap();
+            assert_eq!(read_tree(false, view32, &path).unwrap(), Value::Missing);
+            write_tree(false, view32, &path, &before).unwrap();
+            assert_eq!(read_tree(false, view32, &path).unwrap(), before);
+            assert!(write_tree(false, view32, &path, &before).is_err());
+            assert_eq!(parent.get_value::<u32, _>("sibling").unwrap(), 42);
+            write_tree(false, view32, &path, &Value::Missing).unwrap();
+        }
+        drop(parent);
+        hive(false).delete_subkey_all(&root).unwrap();
+    }
+
     #[test]
     fn atomic_replacement_verifies_and_replaces_existing() {
         let t = tempfile::tempdir().unwrap();

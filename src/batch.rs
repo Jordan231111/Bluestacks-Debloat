@@ -4,7 +4,7 @@ use crate::{
     adb::{Client, Guest, Package},
     discovery::{self, Installation},
     engine, network, platform,
-    transaction::{self, ApplyReport, Plan},
+    transaction::{self, ApplyReport, Backend, Plan},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -133,7 +133,7 @@ fn with_running<T, L: FnMut(String)>(
     instance: &str,
     start_offline: bool,
     log: &mut L,
-    action: impl FnOnce(&Client, &mut L) -> Result<T>,
+    action: impl FnOnce(&Backend, &mut L) -> Result<T>,
 ) -> Result<T> {
     let running = discovery::processes(install)?;
     let is_running = running.iter().any(|p| {
@@ -171,12 +171,16 @@ fn with_running<T, L: FnMut(String)>(
                 Err(error) => return Err(error),
             }
         };
-        let result = action(&client, log);
+        let backend = Backend {
+            guest: Some(client),
+        };
+        let result = action(&backend, log);
         // A framework shutdown flushes delayed settings/package writes as well
         // as filesystem buffers. Only a player started by this queue is closed.
         if started.is_some() {
             log(format!("{instance}: saving Android state before closing…"));
-            client
+            backend
+                .adb()?
                 .prepare_close()
                 .context("Save Android state before closing the queued player")?;
         }
@@ -249,10 +253,11 @@ pub fn scan(
                 };
             }
             log(format!("Scanning {}/{}: {name}", i + 1, names.len()));
-            match with_running(install, name, start_offline, &mut log, |client, _| {
+            match with_running(install, name, start_offline, &mut log, |backend, _| {
+                let client = backend.adb()?;
                 let packages = client.candidates()?;
                 let all = packages.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
-                let plan = engine::guest_plan_connected(client, &all, true)?;
+                let plan = engine::guest_plan_connected(client, &packages, &all, true)?;
                 Ok((client.guest.clone(), packages, plan))
             }) {
                 Ok((guest, packages, plan)) => InstanceScan {
@@ -360,11 +365,12 @@ pub fn apply(
     control: &Control,
     mut log: impl FnMut(String),
 ) -> Result<BatchReport> {
+    ensure!(!batch.entries.is_empty(), "The Android queue is empty");
     let mut names = BTreeSet::new();
     for entry in &batch.entries {
         ensure!(
-            entry.plan.is_some() || entry.error.is_some(),
-            "Android queue entry has neither a review nor an error"
+            entry.plan.is_some() != entry.error.is_some(),
+            "Each Android queue entry must have either a review or an error"
         );
         ensure!(
             names.insert(&entry.instance),
@@ -376,6 +382,15 @@ pub fn apply(
                     .as_ref()
                     .is_some_and(|guest| guest.instance == entry.instance),
                 "Android queue contains a plan for another instance"
+            );
+            ensure!(
+                plan.operations.iter().all(|op| match &op.target {
+                    transaction::Target::Package { name } => crate::adb::reviewed_package(name),
+                    transaction::Target::Setting { name } =>
+                        crate::adb::ANIMATIONS.contains(&name.as_str()),
+                    _ => false,
+                }),
+                "Android queue contains an unreviewed target"
             );
         }
     }
@@ -433,21 +448,28 @@ pub fn apply(
                 &entry.instance,
                 batch.start_offline,
                 &mut log,
-                |client, log| {
+                |backend, log| {
+                    let client = backend.adb()?;
                     ensure!(
                         guest.instance == entry.instance && client.guest.identity == guest.identity,
                         "Android identity changed since review; scan and review again"
                     );
-                    let report =
-                        match transaction::apply_locked(plan, root, &guard, Some(&id), &mut *log) {
-                            Ok(report) => report,
-                            Err(error) => {
-                                // Structural/recovery failures must stop new transactions.
-                                // Ordinary package failures are returned in ApplyReport.
-                                control.cancel();
-                                return Err(error);
-                            }
-                        };
+                    let report = match transaction::apply_locked(
+                        plan,
+                        root,
+                        &guard,
+                        Some(&id),
+                        backend,
+                        &mut *log,
+                    ) {
+                        Ok(report) => report,
+                        Err(error) => {
+                            // Structural/recovery failures must stop new transactions.
+                            // Ordinary package failures are returned in ApplyReport.
+                            control.cancel();
+                            return Err(error);
+                        }
+                    };
                     if report.needs_recovery {
                         control.cancel();
                         log("Queue stopped because recovery needs attention. Completed changes remain recorded.".into());
@@ -464,6 +486,19 @@ pub fn apply(
             }
         }
         results.push(result);
+    }
+    // Retention is per action, not per instance. Verify all members before
+    // considering older backups, and only run this once for the entire queue.
+    if results
+        .iter()
+        .all(|r| !r.report.as_ref().is_some_and(|r| r.needs_recovery))
+        && let Some(current) = results
+            .iter()
+            .rev()
+            .filter_map(|r| r.report.as_ref()?.backup.as_deref())
+            .next()
+    {
+        crate::backup_cleanup::finish_operation(root, &guard, current, &mut log);
     }
     Ok(BatchReport { instances: results })
 }
@@ -664,6 +699,14 @@ mod tests {
         let mut wrong = plan.clone();
         wrong.entries[0].instance = "Rvc64".into();
         assert!(apply(wrong, &root, &Control::default(), |_| {}).is_err());
+        let mut mixed = plan.clone();
+        mixed.entries[0].plan.as_mut().unwrap().operations[0].target = Target::File {
+            path: root.join("untouched"),
+        };
+        assert!(apply(mixed, &root, &Control::default(), |_| {}).is_err());
+        let mut invalid = plan.clone();
+        invalid.entries[0].error = Some("Unavailable".into());
+        assert!(apply(invalid, &root, &Control::default(), |_| {}).is_err());
         let mut duplicate = plan;
         duplicate.entries.push(duplicate.entries[0].clone());
         assert!(apply(duplicate, &root, &Control::default(), |_| {}).is_err());

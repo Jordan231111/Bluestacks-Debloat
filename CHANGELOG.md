@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.3 — 2026-12-26
+
+- Add **Hide title bar offers** for Play & Win and Get Prime ([#4](https://github.com/Jordan231111/Bluestacks-Debloat/issues/4)). It is available separately and in Maximum. Recommended leaves the player file alone.
+- Find App Player 5 when BlueStacks Desktop is also installed. Avoid reading player logs when process identity is already known.
+- Make Android tools setup independent of cleanup choices. Add `host --no-defaults` for running individual host options.
+- Reuse package scans and verified guest connections. Keep the 240 FPS selection when a manual CPU and RAM preset is also set.
+- Improve review labels, text contrast, export feedback, network table layout and recovery confirmation. Save the network sample displayed on screen.
+- Protect damaged recovery batches as a unit, skip unnecessary full startup hashes and avoid shutting down players when retrying an already restored backup.
+- Remove the Store link handler without requesting full control of the parent registry key. Preserve unrelated cloud shortcuts and reject a restore if a conflicting registration reappears.
+- Let PowerShell finish a piped launch while the player stays open.
+
 ## 1.1.2 — 2026-11-06
 
 - Support the Network tab's hosts filter and launcher isolation on KernelSU with an active Magic Mount-rs metamodule, alongside the existing Magisk backend.

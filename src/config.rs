@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, ops::Range, path::Path};
 #[derive(Clone, Debug)]
 pub struct Config {
     text: String,
-    values: BTreeMap<String, (String, Range<usize>)>,
+    values: BTreeMap<String, Range<usize>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -61,9 +61,7 @@ impl Config {
                     };
                     ensure!(!value.contains('"'), "Malformed value for {key}");
                     ensure!(
-                        values
-                            .insert(key.to_owned(), (value.to_owned(), range))
-                            .is_none(),
+                        values.insert(key.to_owned(), range).is_none(),
                         "Duplicate config key: {key}"
                     );
                 }
@@ -74,7 +72,7 @@ impl Config {
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.values.get(key).map(|v| v.0.as_str())
+        self.values.get(key).map(|range| &self.text[range.clone()])
     }
     pub fn keys(&self) -> impl Iterator<Item = &String> {
         self.values.keys()
@@ -83,49 +81,83 @@ impl Config {
         self.text.as_bytes()
     }
 
+    /// Validate a single change without allocating a copy of the config. A restore
+    /// can also encounter a setting already returned to its original value.
+    pub(crate) fn check_edit(&self, edit: &Edit, reverse: bool) -> Result<Option<Range<usize>>> {
+        ensure!(
+            !edit.after.contains(['\n', '\r', '"', '\0'])
+                && !edit.before.contains(['\n', '\r', '"', '\0']),
+            "Invalid config value"
+        );
+        let Some(range) = self.values.get(&edit.key) else {
+            bail!("Config key disappeared: {}", edit.key)
+        };
+        let value = &self.text[range.clone()];
+        if reverse && value == edit.before {
+            return Ok(None);
+        }
+        let expected = if reverse { &edit.after } else { &edit.before };
+        ensure!(
+            value == expected,
+            "{} changed since preview (expected {:?}, found {:?}); rescan first",
+            edit.key,
+            expected,
+            value
+        );
+        Ok(Some(range.clone()))
+    }
+
     pub fn edit(&self, edits: &[Edit], reverse: bool) -> Result<Vec<u8>> {
-        let mut replacements = Vec::new();
+        let mut replacements = Vec::with_capacity(edits.len());
+        let mut length = self.text.len();
         let mut seen = std::collections::BTreeSet::new();
         for edit in edits {
             ensure!(seen.insert(&edit.key), "Duplicate edit: {}", edit.key);
-            ensure!(
-                !edit.after.contains(['\n', '\r', '"', '\0'])
-                    && !edit.before.contains(['\n', '\r', '"', '\0']),
-                "Invalid config value"
-            );
-            let Some((value, range)) = self.values.get(&edit.key) else {
-                bail!("Config key disappeared: {}", edit.key)
-            };
-            let (expected, replacement) = if reverse {
-                (&edit.after, &edit.before)
-            } else {
-                (&edit.before, &edit.after)
-            };
-            // Restore is idempotent, and preserves unrelated changes made since the backup.
-            if reverse && value == replacement {
-                continue;
+            if let Some(range) = self.check_edit(edit, reverse)? {
+                let replacement = if reverse { &edit.before } else { &edit.after };
+                length = length - range.len() + replacement.len();
+                replacements.push((range, replacement.as_bytes()));
             }
-            ensure!(
-                value == expected,
-                "{} changed since preview (expected {:?}, found {:?}); rescan first",
-                edit.key,
-                expected,
-                value
-            );
-            replacements.push((range.clone(), replacement.as_str()));
         }
-        replacements.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
-        let mut text = self.text.clone();
+        // Copy untouched bytes once, even when many values change length.
+        replacements.sort_unstable_by_key(|(range, _)| range.start);
+        let mut output = Vec::with_capacity(length);
+        let mut cursor = 0;
         for (range, value) in replacements {
-            text.replace_range(range, value);
+            output.extend_from_slice(&self.bytes()[cursor..range.start]);
+            output.extend_from_slice(value);
+            cursor = range.end;
         }
-        Ok(text.into_bytes())
+        output.extend_from_slice(&self.bytes()[cursor..]);
+        Ok(output)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unsorted_edits_round_trip_empty_and_multibyte_values_exactly() {
+        let original = "\u{feff}z=\"\"\r\n# café\nsize = 1000 \na=\"世界\"";
+        let edits = [("a", "世界", "a"), ("size", "1000", "24"), ("z", "", "λ")].map(
+            |(key, before, after)| Edit {
+                key: key.into(),
+                before: before.into(),
+                after: after.into(),
+            },
+        );
+        let config = Config::parse(original.into()).unwrap();
+        let result = String::from_utf8(config.edit(&edits, false).unwrap()).unwrap();
+        assert_eq!(result, "\u{feff}z=\"λ\"\r\n# café\nsize = 24 \na=\"a\"");
+        let updated = Config::parse(result).unwrap();
+        assert_eq!(updated.edit(&edits, true).unwrap(), original.as_bytes());
+        assert_eq!(config.edit(&edits, true).unwrap(), original.as_bytes());
+        assert!(
+            config
+                .edit(&[edits[0].clone(), edits[0].clone()], false)
+                .is_err()
+        );
+    }
     #[test]
     fn restore_rejects_injected_recovery_values() {
         let config = Config::parse("a=0\nuntouched=1\n".into()).unwrap();

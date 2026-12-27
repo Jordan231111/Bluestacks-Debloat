@@ -125,14 +125,14 @@ fn prepare(
             bail!("Configuration disappeared")
         };
         let config = Config::parse(String::from_utf8(bytes.clone())?)?;
-        let mut valid = Vec::new();
-        for edit in edits.iter() {
+        let mut valid = Vec::with_capacity(edits.len());
+        for edit in edits.drain(..) {
             if config.get(&edit.key) == Some(edit.after.as_str()) {
                 *unchanged += 1;
                 continue;
             }
-            match config.edit(std::slice::from_ref(edit), false) {
-                Ok(_) => valid.push(edit.clone()),
+            match config.check_edit(&edit, false) {
+                Ok(_) => valid.push(edit),
                 Err(error) if independent => issue(
                     journal,
                     ApplyIssue::failed(edit.key.clone(), format!("{error:#}"), 1),
@@ -142,10 +142,41 @@ fn prepare(
             }
         }
         *edits = valid;
+        // Remote ADB may have been turned on after review, even if the
+        // original plan did not need an edit for that key. Never enable the
+        // bridge unless the same write guarantees local-only access.
+        if config.get("bst.enable_adb_remote_access") != Some("0")
+            && !edits
+                .iter()
+                .any(|e| e.key == "bst.enable_adb_remote_access" && e.after == "0")
+            && let Some(index) = edits
+                .iter()
+                .position(|e| e.key == "bst.enable_adb_access" && e.after == "1")
+        {
+            ensure!(independent, "Remote Android access changed since review");
+            edits.remove(index);
+            issue(
+                journal,
+                ApplyIssue::skipped(
+                    "Local Android tools (ADB)",
+                    "Remote access changed since review. Review again to enable local access only.",
+                    1,
+                ),
+                log,
+            );
+        }
         if edits.is_empty() {
             return Ok(None);
         }
-        operation.label = format!("Update {} BlueStacks settings", edits.len());
+        operation.label = format!(
+            "Update {} BlueStacks {}",
+            edits.len(),
+            if edits.len() == 1 {
+                "setting"
+            } else {
+                "settings"
+            }
+        );
         operation.after = Value::Bytes(config.edit(edits, false)?);
         operation.before = current;
     } else if current == operation.after {
@@ -163,15 +194,23 @@ fn prepare(
 
 pub fn apply(plan: Plan, root: &Path, mut log: impl FnMut(String)) -> Result<ApplyReport> {
     let guard = platform::lock(root)?;
-    apply_locked(plan, root, &guard, None, &mut log)
+    let backend = Backend::new(plan.guest.as_ref())?;
+    let outcome = apply_locked(plan, root, &guard, None, &backend, &mut log)?;
+    if !outcome.needs_recovery
+        && let Some(dir) = &outcome.backup
+    {
+        crate::backup_cleanup::finish_operation(root, &guard, dir, &mut log);
+    }
+    Ok(outcome)
 }
 
 /// A queued batch holds the same operation lock across startup, writes and cleanup.
 pub(crate) fn apply_locked(
     plan: Plan,
     root: &Path,
-    guard: &fs::File,
+    _guard: &fs::File,
     batch_id: Option<&str>,
+    backend: &Backend,
     mut log: impl FnMut(String),
 ) -> Result<ApplyReport> {
     let ranges = groups(&plan)?;
@@ -199,7 +238,6 @@ pub(crate) fn apply_locked(
     } else {
         None
     };
-    let backend = Backend::new(plan.guest.as_ref())?;
     let id = format!(
         "{}-{}",
         chrono::Utc::now().format("%Y%m%d-%H%M%S"),
@@ -268,7 +306,7 @@ pub(crate) fn apply_locked(
             }
             let operation = match prepare(
                 operation,
-                &backend,
+                backend,
                 range.len() == 1,
                 &mut journal,
                 &mut unchanged,
@@ -382,7 +420,7 @@ pub(crate) fn apply_locked(
                     ApplyIssue::failed(entry.label.clone(), &details, change_count(&entry.target));
                 issue(&mut journal, failure, &mut log);
                 if attempted {
-                    match restore_entry(&dir, &journal.entries[index], &backend, &mut log) {
+                    match restore_entry(&dir, &journal.entries[index], backend, &mut log) {
                         Ok(()) => journal.entries[index].status = "not_applied".into(),
                         Err(restore) => {
                             journal.entries[index].status = "failed".into();
@@ -396,7 +434,7 @@ pub(crate) fn apply_locked(
                     journal.entries[index].status = "not_applied".into();
                 }
                 for &prior in applied_in_group.iter().rev() {
-                    match restore_entry(&dir, &journal.entries[prior], &backend, &mut log) {
+                    match restore_entry(&dir, &journal.entries[prior], backend, &mut log) {
                         Ok(()) => journal.entries[prior].status = "restored".into(),
                         Err(error) => {
                             journal.entries[prior].status = "failed".into();
@@ -442,9 +480,6 @@ pub(crate) fn apply_locked(
     .into();
     checkpoint(&dir, &journal)?;
     log(format!("{} Recovery: {}", outcome.summary(), dir.display()));
-    if !outcome.needs_recovery {
-        crate::backup_cleanup::finish_operation(root, guard, &dir, &mut log);
-    }
     Ok(outcome)
 }
 
@@ -485,6 +520,33 @@ mod tests {
             .share_mode(3)
             .open(root.join(name))
             .unwrap()
+    }
+    #[test]
+    fn local_adb_cannot_turn_on_if_remote_access_changed_since_review() {
+        if !platform::is_admin() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config");
+        let changed = b"bst.enable_adb_access=0\nbst.enable_adb_remote_access=1\n";
+        fs::write(&path, changed).unwrap();
+        let op = Operation {
+            label: "Local ADB".into(),
+            target: Target::Config {
+                path: path.clone(),
+                edits: vec![Edit {
+                    key: "bst.enable_adb_access".into(),
+                    before: "0".into(),
+                    after: "1".into(),
+                }],
+            },
+            before: Value::Bytes(vec![]),
+            after: Value::Bytes(vec![]),
+        };
+        let report = apply(plan(temp.path(), vec![op]), temp.path(), |_| {}).unwrap();
+        assert_eq!((report.applied, report.skipped), (0, 1));
+        assert!(report.backup.is_none());
+        assert_eq!(fs::read(path).unwrap(), changed);
     }
     #[test]
     fn twenty_two_of_twenty_three_changes_survive_one_failure_and_restore_cleanly() {

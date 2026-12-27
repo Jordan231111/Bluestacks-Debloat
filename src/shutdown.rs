@@ -73,12 +73,12 @@ fn roots(install: &Installation, cloud_paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn processes(install: &Installation, roots: &[PathBuf]) -> Result<Vec<Process>> {
-    let mut found = discovery::processes(install)?
+    let mut system = System::new()?;
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    let mut found = discovery::processes_in(install, &system, None)
         .into_iter()
         .map(|p| (p.pid, p))
         .collect::<BTreeMap<_, _>>();
-    let mut system = System::new()?;
-    system.refresh_processes(ProcessesToUpdate::All, true);
     for (pid, process) in system.processes() {
         if pid.as_u32() == std::process::id()
             || process.name().eq_ignore_ascii_case("BluestacksDebloat.exe")

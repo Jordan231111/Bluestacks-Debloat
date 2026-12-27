@@ -33,6 +33,7 @@ pub const CLOUD: &[&str] = &[
     "bst.feature.auto_upload_nowgg_moments",
     "bst.enable_auto_upload_recording",
     "bst.feature.nowgg_login_popup",
+    "bst.feature.show_quest_icon",
     "bst.feature.nowbux",
     "bst.show_nowbux_rewards_red_dot_onboarding",
     "bst.feature.show_moments",

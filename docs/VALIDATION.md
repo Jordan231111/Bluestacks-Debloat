@@ -1,5 +1,18 @@
 # Validation record
 
+## 1.1.3 desktop and Android checks — 2026-12-26
+
+Windows x64, BlueStacks **5.22.166.1003** alongside BlueStacks Desktop **16.0.4.1016**. Two fresh guests were used, Nougat 32-bit and Android 13. Test sessions stored recovery data separately from the normal profile.
+
+- Reproduced [issue #4](https://github.com/Jordan231111/Bluestacks-Debloat/issues/4) on Android 13 without `gg.now.ads.service`. Play & Win and Get Prime both disappeared from the title bar after applying the single player edit and cold starting. The Android Store still loaded. Repeat review showed zero changes. Restoring the original player matched its SHA-256 and brought both buttons back on restart. The reporter's exact build **5.22.291.1008** was unavailable.
+- Exercised all seven desktop tabs. Checked the 150% startup layout with local ADB disabled, the one-setting ADB setup preview, Maximum and cloud previews, instance selection, Android scan, review, apply, backup integrity check, restore confirmation and restored status. The saved network sample had the same timestamp and 108 connections as the displayed sample.
+- Applied seven guest changes in one mixed queue. The already running player stayed open, and the stopped guest booted and closed after each stage. Both recovery copies verified. A repeat review showed zero pending changes. Restoring both returned the exact seven original values, also checked after a restart.
+- Checked the unsupported Nougat root screen and inspected the Android 13 shared disk mapping and backup estimate. The stock guest returned no verified Magisk root, and root-only network preview correctly declined to apply filters. Root installation, disk rollback and rooted network writes were outside this run.
+- Exercised removal and recovery of a disposable Services folder. Ran the opt-in copy test against the installed player, configuration and Store tree. This caught the initial `-1` notification setting before the successful rerun.
+- Tested Maximum against the actual installed BlueStacks X. The first full run exposed an access error on the Windows protocol registration. The cloud group rolled back, and the other changes were restored. After narrowing the registry operation, all **40 changes** verified with zero failures or skips. The Store, shortcut and two registrations were absent, and the next preview returned zero changes and zero issues. Immediate restore matched **699 file hashes** (695 Store files, player, config, shortcut and hosts file) and both registry snapshots. The restored journal passed its integrity check.
+- Compared the previous 1.1.2 release executable with the optimized 1.1.3 build on the same running Android 13 instance. Five paired CLI previews of `guest --recommended --animations` alternated build order. Each returned three changes and zero issues. Median wall time including CLI startup fell from **2.75 s to 1.46 s**. These are local measurements, and boot time is excluded.
+- Verified a piped `launch` returned in under 0.1 seconds while the player stayed open. After testing, the player matched its original SHA-256 and both ADB settings were restored to off.
+
 ## 1.1.2 KernelSU compatibility — 2026-11-06
 
 Tested on BlueStacks **5.22.288.1014 / Android 13**, App Player 3, with KernelSU-Next 33457, canonical SUSFS 2.3.0 and SELinux enforcing. Maximum host and Android changes were applied before the final KernelSU installation; Magisk installation was excluded.

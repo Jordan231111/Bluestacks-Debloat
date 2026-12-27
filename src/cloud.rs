@@ -58,7 +58,7 @@ pub fn cloud_roots(remove_x: bool, remove_services: bool) -> Vec<(PathBuf, &'sta
                             && matches!(display.as_str(), "BlueStacks X" | "BlueStacks Store")
                         {
                             Some("BlueStacks X.exe")
-                        } else if remove_services && display == "BlueStacks Services" {
+                        } else if cloud_display(&display, false, remove_services) {
                             Some("BlueStacksServices.exe")
                         } else {
                             None
@@ -98,14 +98,31 @@ fn cloud_display(display: &str, x: bool, services: bool) -> bool {
 }
 fn references(text: &str, roots: &[(PathBuf, &str)]) -> bool {
     let text = text.to_ascii_lowercase().replace('/', "\\");
-    roots
-        .iter()
-        .any(|(p, _)| text.contains(&p.to_string_lossy().to_ascii_lowercase().replace('/', "\\")))
+    roots.iter().any(|(path, _)| {
+        let root = path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .replace('/', "\\");
+        let root = root.trim_end_matches('\\');
+        // A sibling such as "BlueStacks X Tools" is unrelated. The registered
+        // path must lead into this directory or end at a quoted/NUL boundary.
+        !root.is_empty()
+            && text.match_indices(root).any(|(at, _)| {
+                let suffix = &text[at + root.len()..];
+                suffix.is_empty() || suffix.starts_with(['\\', '"', '\0'])
+            })
+    })
 }
 fn shortcut_references(bytes: &[u8], roots: &[(PathBuf, &str)]) -> bool {
     // Shell links contain the full local target as ANSI and/or UTF-16LE. Require
     // the actual cloud root in the link; the shortcut's display name is insufficient.
+    if roots.is_empty() {
+        return false;
+    }
     let ansi = String::from_utf8_lossy(bytes);
+    if references(&ansi, roots) {
+        return true;
+    }
     let wide: String = String::from_utf16_lossy(
         &bytes
             .as_chunks::<2>()
@@ -114,6 +131,9 @@ fn shortcut_references(bytes: &[u8], roots: &[(PathBuf, &str)]) -> bool {
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect::<Vec<_>>(),
     );
+    if references(&wide, roots) {
+        return true;
+    }
     let shifted: String = String::from_utf16_lossy(
         &bytes
             .get(1..)
@@ -124,7 +144,7 @@ fn shortcut_references(bytes: &[u8], roots: &[(PathBuf, &str)]) -> bool {
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect::<Vec<_>>(),
     );
-    references(&ansi, roots) || references(&wide, roots) || references(&shifted, roots)
+    references(&shifted, roots)
 }
 pub fn add_removal(
     install: &Installation,
@@ -332,7 +352,7 @@ pub fn add_removal(
         }
     }
     for dir in folders {
-        if !dir.is_dir() {
+        if roots.is_empty() || !dir.is_dir() {
             continue;
         }
         let mut stack = vec![(dir, 0)];
@@ -374,6 +394,35 @@ pub fn add_removal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cloud_registration_and_shortcut_matching_respects_directory_boundaries() {
+        let roots = [(
+            PathBuf::from(r"C:\Program Files\BlueStacks X"),
+            "BlueStacks X.exe",
+        )];
+        let valid = r#""C:\Program Files\BlueStacks X\BlueStacks X.exe" --open"#;
+        assert!(references(valid, &roots));
+        assert!(references(
+            "c:/program files/bluestacks X/launcher.exe",
+            &roots
+        ));
+        assert!(!references(
+            r"C:\Program Files\BlueStacks X Tools\Other.exe",
+            &roots
+        ));
+        assert!(!references(
+            r"C:\Program Files\BlueStacks X.old\App.exe",
+            &roots
+        ));
+        for prefix in [vec![], vec![0xff]] {
+            let data = prefix
+                .into_iter()
+                .chain(valid.encode_utf16().flat_map(u16::to_le_bytes))
+                .collect::<Vec<_>>();
+            assert!(shortcut_references(&data, &roots));
+        }
+    }
+
     #[test]
     fn local_player_never_matches_cloud_product_name() {
         for n in [

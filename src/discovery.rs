@@ -62,6 +62,8 @@ pub struct Snapshot {
     pub cpu_count: usize,
     pub ram_mb: u64,
     pub admin: bool,
+    #[serde(default)]
+    pub adb_enabled: bool,
 }
 
 pub fn valid_instance(name: &str) -> bool {
@@ -85,6 +87,13 @@ pub fn data_root(path: &Path) -> Option<PathBuf> {
     }
     None
 }
+// BlueStacks Desktop registers the same executable and config filenames, but
+// its polar engine is a different product. Never select it as App Player 5.
+fn app_player_registration(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("bluestacks") && name != "bluestacks_polar"
+}
+
 pub fn installations() -> Result<Vec<Installation>> {
     let mut result = Vec::new();
     let mut seen = BTreeSet::new();
@@ -98,7 +107,7 @@ pub fn installations() -> Result<Vec<Installation>> {
             for name in software
                 .enum_keys()
                 .flatten()
-                .filter(|n| n.to_ascii_lowercase().starts_with("bluestacks"))
+                .filter(|n| app_player_registration(n))
             {
                 let Ok(key) = software.open_subkey(&name) else {
                     continue;
@@ -212,103 +221,135 @@ pub fn log_tail(install: &Installation) -> Result<String> {
     let mut f = fs::File::open(install.data_dir.join("Logs").join("Player.log"))?;
     let len = f.metadata()?.len();
     f.seek(SeekFrom::Start(len.saturating_sub(2 * 1024 * 1024)))?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    let mut buf = Vec::with_capacity(len.min(2 * 1024 * 1024) as usize);
+    f.take(2 * 1024 * 1024).read_to_end(&mut buf)?;
+    Ok(String::from_utf8(buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 pub fn processes(install: &Installation) -> Result<Vec<Process>> {
     let mut sys = System::new()?;
     sys.refresh_processes(ProcessesToUpdate::All, true);
-    // The player protects its executable path/command line on recent builds. Correlate
-    // timestamped instance logs with process birth time, so recycled PIDs cannot match.
-    let re = regex::Regex::new(r"(?m)^(\S+\s+\S+)\s+(\d+)\s+\d+\s+\S+\s+([A-Za-z0-9_]+)\s+\[")?;
-    let mut logged = BTreeMap::new();
-    for c in re.captures_iter(&log_tail(install).unwrap_or_default()) {
-        if let (Ok(pid), Some(time)) = (
-            c[2].parse::<u32>(),
-            player_log_timestamp(&c[1], &chrono::Local),
-        ) {
-            // BlueStacks can keep the old DST offset after Windows changes clocks.
-            // Its wall clock is still local. Normalize that wall time with Windows'
-            // timezone rules instead of trusting the cached suffix in Player.log.
-            logged.insert(pid, (time, c[3].to_owned()));
-        }
-    }
-    // Each VM keeps its own UTC startup header even when the shared Player.log
-    // rotates or a quiet player's lines fall outside its tail.
-    if let Ok(conf) = Config::read(&install.conf()) {
-        for instance in instances(install, &conf) {
-            let path = install
-                .data_dir
-                .join("Engine")
-                .join(&instance.name)
-                .join("Logs/BstkCore.log");
-            let mut bytes = Vec::new();
-            if let Ok(file) = fs::File::open(path)
-                && file.take(16 * 1024).read_to_end(&mut bytes).is_ok()
-                && let Some((pid, time, executable)) =
-                    core_log_identity(&String::from_utf8_lossy(&bytes))
-                && platform::same_path(&executable, &install.player())
-                && let Some(process) = sys.process(sysinfo::Pid::from_u32(pid))
-                && process.name().eq_ignore_ascii_case("HD-Player.exe")
-                && time >= process.start_time() as i64
-                && log_matches_process(time, process.start_time(), chrono::Utc::now().timestamp())
-            {
-                logged.insert(pid, (time, instance.name));
-            }
-        }
-    }
+    Ok(processes_in(install, &sys, None))
+}
+
+pub(crate) fn processes_in(
+    install: &Installation,
+    sys: &System,
+    known: Option<&[Instance]>,
+) -> Vec<Process> {
     let mut out = Vec::new();
+    let mut unresolved = BTreeMap::new();
     for (pid, p) in sys.processes() {
         if pid.as_u32() == std::process::id()
             || p.name().eq_ignore_ascii_case("BluestacksDebloat.exe")
         {
             continue;
         }
-        let name = p.name().to_string_lossy().into_owned();
-        let path = p.exe().map(Path::to_owned);
-        let exact = path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .is_some_and(|p| platform::same_path(p, &install.install_dir));
-        let instance = command_instance(p.cmd()).filter(|_| exact).or_else(|| {
-            logged
-                .get(&pid.as_u32())
-                .filter(|(time, _)| {
-                    log_matches_process(*time, p.start_time(), chrono::Utc::now().timestamp())
-                })
-                .map(|(_, n)| n.clone())
+        let player = p.name().eq_ignore_ascii_case("HD-Player.exe");
+        let exact = p
+            .exe()
+            .and_then(Path::parent)
+            .is_some_and(|path| platform::same_path(path, &install.install_dir));
+        // A log must never override a readable path from a different install.
+        if !(exact || player && p.exe().is_none()) {
+            continue;
+        }
+        let instance = if player && exact {
+            command_instance(p.cmd())
+        } else {
+            None
+        };
+        if player && instance.is_none() {
+            unresolved.insert(pid.as_u32(), out.len());
+        }
+        out.push(Process {
+            pid: pid.as_u32(),
+            name: p.name().to_string_lossy().into_owned(),
+            path: p.exe().map(Path::to_owned),
+            instance,
+            memory_mb: p.memory() / 1024 / 1024,
+            start_time: p.start_time(),
         });
-        if exact || name.eq_ignore_ascii_case("HD-Player.exe") && instance.is_some() {
-            out.push(Process {
-                pid: pid.as_u32(),
-                name,
-                path,
-                instance,
-                memory_mb: p.memory() / 1024 / 1024,
-                start_time: p.start_time(),
-            });
-        } else if name.eq_ignore_ascii_case("HD-Player.exe") && path.is_none() {
-            // Include unknown protected players to veto offline writes, but never target
-            // one with ADB until positive instance evidence is available.
-            out.push(Process {
-                pid: pid.as_u32(),
-                name,
-                path,
-                instance: None,
-                memory_mb: p.memory() / 1024 / 1024,
-                start_time: p.start_time(),
-            });
+    }
+    if unresolved.is_empty() {
+        return out;
+    }
+    // Prefer each VM's UTC startup header. Only read the shared log if a
+    // protected player still has no identity after checking those headers.
+    let loaded;
+    let known = match known {
+        Some(known) => known,
+        None => {
+            loaded = Config::read(&install.conf())
+                .map(|c| instances(install, &c))
+                .unwrap_or_default();
+            &loaded
+        }
+    };
+    let now = chrono::Utc::now().timestamp();
+    for instance in known {
+        let path = install
+            .data_dir
+            .join("Engine")
+            .join(&instance.name)
+            .join("Logs/BstkCore.log");
+        let mut bytes = Vec::new();
+        if let Ok(file) = fs::File::open(path)
+            && file.take(16 * 1024).read_to_end(&mut bytes).is_ok()
+            && let Some((pid, time, executable)) =
+                core_log_identity(&String::from_utf8_lossy(&bytes))
+            && let Some(&index) = unresolved.get(&pid)
+            && platform::same_path(&executable, &install.player())
+            && time >= out[index].start_time as i64
+            && log_matches_process(time, out[index].start_time, now)
+        {
+            out[index].instance = Some(instance.name.clone());
+            unresolved.remove(&pid);
+            if unresolved.is_empty() {
+                return out;
+            }
         }
     }
-    Ok(out)
+    if let Ok(tail) = log_tail(install) {
+        match_player_logs(&tail, &mut out, unresolved, now);
+    }
+    out
+}
+
+fn match_player_logs(
+    tail: &str,
+    players: &mut [Process],
+    mut unresolved: BTreeMap<u32, usize>,
+    now: i64,
+) {
+    static LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(\S+\s+\S+)\s+(\d+)\s+\d+\s+\S+\s+([A-Za-z0-9_]+)\s+\[").unwrap()
+    });
+    // Only the newest timestamped row for a live PID counts. Do not fall
+    // through to a recycled PID's older row if that timestamp is out of bounds.
+    for line in tail.lines().rev() {
+        if let Some(c) = LINE.captures(line)
+            && let Ok(pid) = c[2].parse::<u32>()
+            && unresolved.contains_key(&pid)
+            && let Some(time) = player_log_timestamp(&c[1], &chrono::Local)
+            && let Some(index) = unresolved.remove(&pid)
+        {
+            if log_matches_process(time, players[index].start_time, now) && valid_instance(&c[3]) {
+                players[index].instance = Some(c[3].to_owned());
+            }
+            if unresolved.is_empty() {
+                break;
+            }
+        }
+    }
 }
 pub fn snapshot(installation: Installation) -> Result<Snapshot> {
     installation.validate()?;
     let conf = Config::read(&installation.conf())?;
     let instances = instances(&installation, &conf);
-    let processes = processes(&installation)?;
     let mut sys = System::new()?;
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let processes = processes_in(&installation, &sys, Some(&instances));
     sys.refresh_memory();
     Ok(Snapshot {
         installation,
@@ -319,6 +360,7 @@ pub fn snapshot(installation: Installation) -> Result<Snapshot> {
             .unwrap_or(1),
         ram_mb: sys.total_memory() / 1024 / 1024,
         admin: platform::is_admin(),
+        adb_enabled: conf.get("bst.enable_adb_access") == Some("1"),
     })
 }
 pub fn require_stopped(install: &Installation) -> Result<()> {
@@ -439,6 +481,38 @@ pub(crate) fn guest_powered_off(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_registration_does_not_compete_with_app_player_5() {
+        assert!(app_player_registration("BlueStacks_nxt"));
+        assert!(!app_player_registration("BlueStacks_polar"));
+        assert!(!app_player_registration("BLUESTACKS_POLAR"));
+        assert!(!app_player_registration("OtherVendor"));
+    }
+    #[test]
+    fn newest_live_player_row_wins_and_future_or_recycled_pid_stays_unknown() {
+        let now = chrono::Local::now();
+        let timestamp = now.format("%Y-%m-%d %H:%M:%S%.3f%z");
+        let line = |pid, name: &str| format!("{timestamp} {pid} 55 INFO {name} [test]\n");
+        let tail = line(12, "Pie64") + &line(18, "Pie64") + &line(12, "Rvc64") + &line(80, "Rvc64");
+        let make = |pid, birth| Process {
+            pid,
+            name: "HD-Player.exe".into(),
+            path: None,
+            instance: None,
+            memory_mb: 1,
+            start_time: birth,
+        };
+        let birth = now.timestamp() as u64;
+        let mut players = [make(12, birth - 1), make(18, birth + 10)];
+        match_player_logs(
+            &tail,
+            &mut players,
+            BTreeMap::from([(12, 0), (18, 1)]),
+            now.timestamp(),
+        );
+        assert_eq!(players[0].instance.as_deref(), Some("Rvc64"));
+        assert_eq!(players[1].instance, None);
+    }
     #[test]
     fn shutdown_evidence_requires_the_current_vm_process_and_a_powered_off_state() {
         let t = tempfile::tempdir().unwrap();

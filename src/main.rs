@@ -57,6 +57,9 @@ enum Action {
         apply: bool,
         #[arg(long)]
         maximum: bool,
+        /// Start with nothing selected (omit default ads, statistics and download changes).
+        #[arg(long, conflicts_with = "maximum")]
+        no_defaults: bool,
         #[arg(long)]
         cloud: bool,
         #[arg(long)]
@@ -75,6 +78,9 @@ enum Action {
         patch: bool,
         #[arg(long)]
         keep_features: bool,
+        /// Hide downloaded title bar promotions for all instances (reversible player edit).
+        #[arg(long)]
+        hide_title_bar_offers: bool,
         #[arg(long)]
         enable_adb: bool,
         #[arg(long, value_enum, default_value = "keep")]
@@ -141,10 +147,20 @@ fn json(value: &impl serde::Serialize) -> Result<()> {
 fn main() {
     let cli = std::env::args_os().len() > 1;
     if cli {
+        // A long-lived player must not retain the caller's redirected pipes.
+        // Otherwise e.g. "launch | Out-Null" waits until the player exits.
+        use windows_sys::Win32::Foundation::{
+            HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+        };
+        use windows_sys::Win32::System::Console::*;
         unsafe {
-            windows_sys::Win32::System::Console::AttachConsole(
-                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
-            );
+            for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                let handle = GetStdHandle(stream);
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+            AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
     let result = if cli { run_cli() } else { ui::run() };
@@ -189,6 +205,19 @@ fn run_cli() -> Result<()> {
         return transaction::restore(backup, &root, |s| eprintln!("{s}"));
     }
     let install = discovery::select(args.install.as_deref(), args.conf.as_deref())?;
+    // Installation-wide commands don't need to enumerate processes and instances.
+    match args.command {
+        Some(Action::Network) => return json(&network::report(&install)?),
+        Some(Action::PatchInfo) => {
+            return json(&patch::inspect(&std::fs::read(install.player())?)?);
+        }
+        Some(Action::Close) => {
+            rooting::stop_players(&install, &mut |line| eprintln!("{line}"))?;
+            println!("BlueStacks and its companions are stopped.");
+            return Ok(());
+        }
+        _ => {}
+    }
     let snapshot = discovery::snapshot(install.clone())?;
     let selected = || {
         anyhow::ensure!(
@@ -255,6 +284,7 @@ fn run_cli() -> Result<()> {
         Some(Action::Host {
             apply,
             maximum,
+            no_defaults,
             cloud,
             remove_x,
             remove_services,
@@ -264,11 +294,14 @@ fn run_cli() -> Result<()> {
             hosts,
             patch,
             keep_features,
+            hide_title_bar_offers,
             enable_adb,
             performance,
         }) => {
             let mut o = if maximum {
                 HostOptions::maximum()
+            } else if no_defaults {
+                HostOptions::empty()
             } else {
                 HostOptions::default()
             };
@@ -281,6 +314,7 @@ fn run_cli() -> Result<()> {
             o.hosts |= hosts;
             o.patch = patch;
             o.keep_features |= keep_features;
+            o.hide_title_bar_offers |= hide_title_bar_offers;
             o.enable_adb |= enable_adb;
             o.performance = performance;
             let plan = engine::host_plan_many(&snapshot, &selected_many()?, &o)?;
@@ -346,18 +380,14 @@ fn run_cli() -> Result<()> {
                 return Ok(());
             }
             let name = &names[0];
-            if recommended {
-                package.extend(
-                    engine::guest_scan(&install, name)?
-                        .1
-                        .into_iter()
-                        .filter(|p| p.recommended)
-                        .map(|p| p.name),
-                );
-            }
-            package.sort();
-            package.dedup();
-            let plan = engine::guest_plan(&install, name, &package, animations)?;
+            let client = adb::Client::connect(&install, name)?;
+            let plan = engine::guest_plan_with_recommendations(
+                &client,
+                &package,
+                animations,
+                recommended,
+            )?;
+            drop(client);
             if apply {
                 let result = transaction::apply(plan, &root, |s| eprintln!("{s}"))?;
                 json(&result)?;
@@ -366,7 +396,6 @@ fn run_cli() -> Result<()> {
                 json(&plan.summary())?;
             }
         }
-        Some(Action::Network) => json(&network::report(&install)?)?,
         Some(Action::RootNetwork {
             apply,
             hosts,
@@ -381,18 +410,16 @@ fn run_cli() -> Result<()> {
                 json(&plan.summary())?;
             }
         }
-        Some(Action::PatchInfo) => json(&patch::inspect(&std::fs::read(install.player())?)?)?,
         Some(Action::Screenshot { output }) => {
             adb::Client::connect(&install, selected()?)?.screenshot(&output)?;
             println!("{}", output.display());
         }
         Some(Action::Launch) => discovery::launch(&install, selected()?)?,
-        Some(Action::Close) => {
-            rooting::stop_players(&install, &mut |line| eprintln!("{line}"))?;
-            println!("BlueStacks and its companions are stopped.");
-        }
         Some(
-            Action::Backups
+            Action::Network
+            | Action::PatchInfo
+            | Action::Close
+            | Action::Backups
             | Action::Restore { .. }
             | Action::VerifyBackups
             | Action::CleanupBackups
@@ -401,4 +428,26 @@ fn run_cli() -> Result<()> {
         None => ui::run()?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn independent_player_option_and_default_cleanup_are_explicit() {
+        let args =
+            Args::try_parse_from(["app", "host", "--no-defaults", "--hide-title-bar-offers"])
+                .unwrap();
+        assert!(matches!(
+            args.command,
+            Some(Action::Host {
+                no_defaults: true,
+                hide_title_bar_offers: true,
+                maximum: false,
+                apply: false,
+                ..
+            })
+        ));
+        assert!(Args::try_parse_from(["app", "host", "--no-defaults", "--maximum"]).is_err());
+    }
 }

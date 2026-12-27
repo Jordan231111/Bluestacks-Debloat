@@ -155,35 +155,74 @@ pub fn patched(b: &[u8]) -> Result<(Vec<u8>, PatchReport)> {
 /// local feature flags. The equal-length URL change leaves code/layout intact.
 /// Require one NUL-terminated endpoint in mapped data and a real .text reference.
 pub fn persistent_features(b: &[u8]) -> Result<(Vec<u8>, PatchReport)> {
-    const ORIGINAL: &[u8] = b"/app_player/get_conf_updates\0";
-    const PATCHED: &[u8] = b"/app_player/bsd_conf_updates\0";
+    let mut output = b.to_vec();
+    let offset = PlayerEndpoint::Features.disable(&mut output)?;
+    Ok((
+        output,
+        PatchReport {
+            offsets: offset.into_iter().collect(),
+            already_patched: usize::from(offset.is_none()),
+            sha256: crate::platform::hash(b),
+        },
+    ))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PlayerEndpoint {
+    Features,
+    TitleBar,
+}
+
+impl PlayerEndpoint {
+    /// Change only an exact request path. No code, shared server name or
+    /// subscription state is touched. Validate before changing even one byte.
+    pub(crate) fn disable(self, b: &mut [u8]) -> Result<Option<usize>> {
+        match self {
+            Self::Features => disable_endpoint(
+                b,
+                b"/app_player/get_conf_updates\0",
+                b"/app_player/bsd_conf_updates\0",
+            ),
+            Self::TitleBar => disable_endpoint(
+                b,
+                b"/app_player/get_topbar_icons\0",
+                b"/app_player/bsd_topbar_icons\0",
+            ),
+        }
+    }
+}
+
+fn disable_endpoint<const N: usize>(
+    b: &mut [u8],
+    original: &[u8; N],
+    patched: &[u8; N],
+) -> Result<Option<usize>> {
     let sections = sections(b)?;
-    let text = sections.iter().filter(|s| s.text).collect::<Vec<_>>();
-    ensure!(text.len() == 1, "Expected one .text section");
-    let text = text[0];
-    let matches = [ORIGINAL, PATCHED]
-        .into_iter()
-        .flat_map(|needle| {
-            b.windows(needle.len())
-                .enumerate()
-                .filter_map(move |(at, value)| (value == needle).then_some((at, needle == PATCHED)))
-        })
-        .collect::<Vec<_>>();
+    let mut texts = sections.iter().filter(|s| s.text);
+    let text = texts.next().context("Missing .text section")?;
+    ensure!(texts.next().is_none(), "Expected one .text section");
+    let mut matches = b
+        .windows(N)
+        .enumerate()
+        .filter(|(_, value)| *value == original || *value == patched);
+    let (offset, found) = matches
+        .next()
+        .context("This version of HD-Player does not have the expected request path")?;
     ensure!(
-        matches.len() == 1,
-        "This player has no unique supported feature-refresh endpoint; the persistence patch was not applied"
+        matches.next().is_none(),
+        "More than one matching player request path"
     );
-    let (offset, already) = matches[0];
+    let already = found == patched;
     let data = sections
         .iter()
         .find(|s| {
             !s.text
                 && offset >= s.raw
                 && offset
-                    .checked_add(ORIGINAL.len())
+                    .checked_add(N)
                     .is_some_and(|end| end <= s.raw + s.size)
         })
-        .context("Feature endpoint is outside a mapped data section")?;
+        .context("Player request path is outside a mapped data section")?;
     let endpoint_rva = data.rva as i64 + (offset - data.raw) as i64;
     let referenced = (text.raw..(text.raw + text.size).saturating_sub(6)).any(|at| {
         matches!(b[at], 0x48 | 0x4c)
@@ -194,20 +233,12 @@ pub fn persistent_features(b: &[u8]) -> Result<(Vec<u8>, PatchReport)> {
                 + i32::from_le_bytes(b[at + 3..at + 7].try_into().unwrap()) as i64
                 == endpoint_rva
     });
-    ensure!(
-        referenced,
-        "Feature endpoint has no validated executable reference; refusing to patch"
-    );
-    let mut output = b.to_vec();
-    output[offset..offset + PATCHED.len()].copy_from_slice(PATCHED);
-    Ok((
-        output,
-        PatchReport {
-            offsets: if already { vec![] } else { vec![offset] },
-            already_patched: usize::from(already),
-            sha256: crate::platform::hash(b),
-        },
-    ))
+    ensure!(referenced, "Player request path has no validated reference");
+    if already {
+        return Ok(None);
+    }
+    b[offset..offset + N].copy_from_slice(patched);
+    Ok(Some(offset))
 }
 #[cfg(test)]
 mod tests {
@@ -246,6 +277,30 @@ mod tests {
         b[0x320..0x323].copy_from_slice(&[0x48, 0x8d, 0x0d]);
         b[0x323..0x327].copy_from_slice(&0xf19i32.to_le_bytes());
         b
+    }
+    #[test]
+    fn title_bar_is_independent_idempotent_and_refuses_ambiguous_data() {
+        let mut b = feature_fixture();
+        let path = b"/app_player/get_topbar_icons\0";
+        b[0x580..0x580 + path.len()].copy_from_slice(path);
+        let endpoint = PlayerEndpoint::TitleBar;
+        let original = b.clone();
+        assert!(endpoint.disable(&mut b).is_err());
+        assert_eq!(b, original);
+        b[0x330..0x333].copy_from_slice(&[0x48, 0x8d, 0x0d]);
+        b[0x333..0x337].copy_from_slice(&0xf49i32.to_le_bytes());
+        let before = b.clone();
+        assert_eq!(endpoint.disable(&mut b).unwrap(), Some(0x580));
+        assert_eq!(before.iter().zip(&b).filter(|(a, b)| a != b).count(), 3);
+        assert_eq!(endpoint.disable(&mut b).unwrap(), None);
+        assert_eq!(
+            PlayerEndpoint::Features.disable(&mut b).unwrap(),
+            Some(0x540)
+        );
+        b[0x5c0..0x5c0 + path.len()].copy_from_slice(path);
+        let previous = b.clone();
+        assert!(endpoint.disable(&mut b).is_err());
+        assert_eq!(b, previous);
     }
     #[test]
     fn feature_patch_is_targeted_idempotent_and_composes_with_integrity_patch() {
