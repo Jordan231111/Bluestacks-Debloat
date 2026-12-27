@@ -245,15 +245,21 @@ pub(crate) fn processes_in(
         .with_memory()
         .with_exe(UpdateKind::OnlyIfNotSet);
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, fields);
+    let in_install = |p: &sysinfo::Process| {
+        p.exe().and_then(Path::parent).is_some_and(|path| {
+            platform::same_path(path, &install.install_dir)
+                // A player started through a short (8.3) Windows path can
+                // report that alias even when discovery has the long path.
+                || (p.name().eq_ignore_ascii_case("HD-Player.exe")
+                    && path.as_os_str().as_encoded_bytes().contains(&b'~')
+                    && platform::absolute(path).is_ok_and(|full|
+                        platform::same_path(&full, &install.install_dir)))
+        })
+    };
     let players = sys
         .processes()
         .iter()
-        .filter(|(_, p)| {
-            p.name().eq_ignore_ascii_case("HD-Player.exe")
-                && p.exe()
-                    .and_then(Path::parent)
-                    .is_some_and(|path| platform::same_path(path, &install.install_dir))
-        })
+        .filter(|(_, p)| p.name().eq_ignore_ascii_case("HD-Player.exe") && in_install(p))
         .map(|(pid, _)| *pid)
         .collect::<Vec<_>>();
     if !players.is_empty() {
@@ -272,10 +278,7 @@ pub(crate) fn processes_in(
             continue;
         }
         let player = p.name().eq_ignore_ascii_case("HD-Player.exe");
-        let exact = p
-            .exe()
-            .and_then(Path::parent)
-            .is_some_and(|path| platform::same_path(path, &install.install_dir));
+        let exact = in_install(p);
         // A log must never override a readable path from a different install.
         if !(exact || player && p.exe().is_none()) {
             continue;

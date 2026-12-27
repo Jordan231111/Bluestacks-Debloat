@@ -235,6 +235,7 @@ fn cloud_preview_matches_owned_locations_and_ignores_nearby_shortcuts() {
     let preview: Value = serde_json::from_slice(&result.stdout).unwrap();
     let changes = preview["changes"].as_array().unwrap();
     for folder in [program, cache, profile] {
+        let folder = bluestacks_debloat::platform::absolute(&folder).unwrap();
         assert!(
             changes.iter().any(|op| op["target"]["Directory"]["path"]
                 .as_str()

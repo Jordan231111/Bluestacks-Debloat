@@ -20,14 +20,14 @@ The [coverage script](../tools/coverage.ps1) measured only mapped production lin
 
 | Area | Baseline | 1.1.5 |
 |---|---:|---:|
-| All production code | 50.9% (4,386 / 8,622) | 68.1% (6,194 / 9,102) |
+| All production code | 50.9% (4,386 / 8,622) | 68.0% (6,193 / 9,103) |
 | Android bridge | 9.8% | 70.8% |
 | Android queues | 47.7% | 88.8% |
 | Cloud cleanup | 14.2% | 88.9% |
 | CLI entry point | 0.0% | 71.9% |
 | Virtual disks | 14.0% | 49.9% |
 
-The 146 automated tests include isolated CLI and Android fixtures, exact instance ownership, recovery after a changed guest identity, 128 host option combinations, malformed partition tables and preservation of neighboring disk bytes. Rooted network controls and live disk attachment remain less covered than the ordinary cleanup paths.
+The 146 automated tests include isolated CLI and Android fixtures, exact instance ownership, recovery after a changed guest identity, 128 host option combinations, malformed partition tables and preservation of neighboring disk bytes. All five CLI tests also passed with a Windows 8.3 alias for the temporary directory. Rooted network controls and live disk attachment remain less covered than the ordinary cleanup paths.
 
 ## 1.1.4 rooting alignment — 2026-12-26
 
@@ -84,7 +84,7 @@ This run used **BlueStacks 5.22.288.1014**, launcher **10.42.288.1001**, and the
 - The updated code passed formatting, Clippy with warnings denied and **103 tests**, including retry/ownership regressions, instance fallback, runtime UI refresh and 840 layout combinations.
 - Fault injection terminated only the probe's private ADB daemon during a package write, an animation write and a root-network check. All three operations recovered and verified their original target values. A dependency audit reported zero known Rust dependency vulnerabilities and zero warnings.
 
-Private logs, before/after screenshots and both restart inspections are under `.local/evidence/e2e-20261105` (excluded from Git). Earlier multi-version and restore validation below remains historical evidence, not a claim that every older Android variant or restore path was rerun for 1.1.1.
+Private logs, before/after screenshots and both restart inspections were excluded from Git. The multi-version and restore results below describe earlier runs. Only the checks listed for 1.1.1 were repeated for that build.
 
 Local validation was performed on Windows 10 IoT Enterprise LTSC x64, BlueStacks **5.22.265.1013**. Version 1.1.0 adds disposable **Nougat32, Nougat64, Pie64, Rvc64 and Tiramisu64** tests to the original three-version validation below. The final build pins stable Rust **1.99.1**, edition 2024. This is a local validation record, not a claim of compatibility with every BlueStacks release or game.
 
@@ -101,7 +101,7 @@ All direct dependencies were checked against the crates.io stable releases and u
 - Native root system-file preparation and read-back verification passed on an **expendable copied 8 GiB system partition**, including the staged commit. The original master was not written. A complete live root-install/unroot cycle was not repeated; the original root-cycle evidence below still describes its tested scope.
 - Read-only root inspection passed for all four retained instances, including a clone whose system image is registered in its master machine. Root disk lookup now follows only current hardware image UUIDs through the shared machine registry. Regression cases reject unattached guesses and conflicting registrations, ignore snapshot-only images, and verify XML-escaped paths and shared-instance detection.
 
-Stress reports are under `.local/evidence/stress-20261104` and excluded from Git. Temporary Android instances, copied disks, fixture files and stress executables are removed after verification; concise result records remain for the audit trail.
+Stress reports were excluded from Git. This summary records the results after cleanup of the temporary Android instances, copied disks, fixture files and stress executables.
 
 ## 1.1.0 Android and multi-instance validation — 2026-11-03
 
@@ -122,7 +122,7 @@ Five fresh instances were created through BlueStacks' Multi-instance Manager, in
 | Desktop workflow | Native UI checks covered explicit selection, Select all, Clear selection disabling Review, host review without writes, Android scanning/review, and fixed actions at 600×700 and 800×620 with 200% text. |
 | Temporary-instance cleanup | All five test instances, including both newly downloaded Nougat masters, were deleted through the Manager. Only the original Pie64, Rvc64 and Tiramisu64 remain; their configuration keys match the pre-test copy. The original player PID and birth time were preserved. |
 
-Private evidence is in `.local/evidence/batch-review`, including per-instance scans, previews, apply reports, backup audits, cold-boot results, exact-restore comparisons, cancellation and cleanup records. The full root installation/unroot cycle was not repeated for 1.1.0.
+Private scans, previews, apply reports, backup audits, cold-boot results, exact-restore comparisons, cancellation and cleanup records were excluded from Git. The full root installation/unroot cycle was not repeated for 1.1.0.
 
 ## Automated checks
 
@@ -184,4 +184,4 @@ The complete native installation/repair/unroot cycle was exercised on Android 11
 
 The Google Play test stops at the sign-in screen. No user's account credentials, purchases, game saves or game-specific anti-cheat behavior were used for testing. No game FPS benchmark or universal “all traffic is blocked” claim is made. Network snapshots are process-owned TCP endpoints plus recent-log domains, not decrypted traffic inspection.
 
-Local private logs and raw evidence are under `.local/evidence` and excluded from Git. Selected UI/Android screenshots in `docs/images` contain no account credentials. Root and debloat recovery copies remain in the application's local data directory.
+Local private logs, raw test data and recovery copies are excluded from Git. Selected UI/Android screenshots in `docs/images` contain no account credentials.
