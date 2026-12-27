@@ -12,6 +12,7 @@ The official Windows download and [BlueStacks 5.22 release notes](https://suppor
 - Verified that the scheduled helper could be paused, reviewed as already paused and restored to the exact prior task definition. Both running player PIDs survived a helper-only apply and restore. The helper is deliberately manual because pausing scheduled checks may also affect maintenance.
 - Five paired wall-clock runs on the same two running guests compared 1.1.4 with the optimized Android scan path. The build order alternated. Median package listing fell from 2.84 s to 2.20 s. Median guest review was similar at 2.68 s and 2.66 s. Each review found the same seven changes. These local samples exclude boot time.
 - The separate disposable-copy Store test passed. Root installation and rooted network writes were not rerun on this build. Earlier root validation is recorded below.
+- The upgrade left the original Android 13 master with a 1.14 machine file and the fresh guest with a 1.19 file. Read-only root inspection confirmed all four machines resolve the right shared master and individual Android data disk. Regression tests also reject ambiguous controller lists.
 
 ### Automated coverage
 
@@ -19,14 +20,14 @@ The [coverage script](../tools/coverage.ps1) measured only mapped production lin
 
 | Area | Baseline | 1.1.5 |
 |---|---:|---:|
-| All production code | 50.9% (4,386 / 8,622) | 68.0% (6,170 / 9,078) |
+| All production code | 50.9% (4,386 / 8,622) | 68.1% (6,194 / 9,102) |
 | Android bridge | 9.8% | 70.8% |
 | Android queues | 47.7% | 88.8% |
 | Cloud cleanup | 14.2% | 88.9% |
 | CLI entry point | 0.0% | 71.9% |
 | Virtual disks | 14.0% | 49.9% |
 
-The 145 automated tests include isolated CLI and Android fixtures, exact instance ownership, recovery after a changed guest identity, 128 host option combinations, malformed partition tables and preservation of neighboring disk bytes. Rooted network controls and live disk attachment remain less covered than the ordinary cleanup paths.
+The 146 automated tests include isolated CLI and Android fixtures, exact instance ownership, recovery after a changed guest identity, 128 host option combinations, malformed partition tables and preservation of neighboring disk bytes. Rooted network controls and live disk attachment remain less covered than the ordinary cleanup paths.
 
 ## 1.1.4 rooting alignment — 2026-12-26
 

@@ -106,9 +106,33 @@ fn disk_from_xml(bstk: &Path, filename: &str) -> Result<PathBuf> {
         .children()
         .find(|node| node.is_element() && node.tag_name().name() == "Hardware")
         .context("Machine XML has no current Hardware section")?;
-    let attached = hardware
+    // An upgrade can leave a 1.14 master alongside 1.19 clones. The older
+    // format places StorageControllers next to Hardware, the newer inside it.
+    // Only current direct children count. Snapshots have their own hardware.
+    let mut controllers = hardware
+        .children()
+        .chain(current.children())
+        .filter(|node| node.is_element() && node.tag_name().name() == "StorageControllers");
+    let storage = controllers
+        .next()
+        .context("Machine XML has no current storage controllers")?;
+    ensure!(
+        controllers.next().is_none(),
+        "Ambiguous current storage controllers in {}",
+        bstk.display()
+    );
+    let attached = storage
         .descendants()
         .filter(|node| node.is_element() && node.tag_name().name() == "Image")
+        .filter(|node| {
+            node.parent_element().is_some_and(|parent| {
+                parent == storage
+                    || parent.tag_name().name() == "AttachedDevice"
+                        && parent
+                            .attribute("type")
+                            .is_none_or(|kind| kind.eq_ignore_ascii_case("HardDisk"))
+            })
+        })
         .filter_map(|node| node.attribute("uuid"))
         .map(uuid::Uuid::parse_str)
         .collect::<std::result::Result<BTreeSet<_>, _>>()?;
@@ -155,6 +179,11 @@ fn disk_from_xml(bstk: &Path, filename: &str) -> Result<PathBuf> {
         for node in document
             .descendants()
             .filter(|node| node.is_element() && node.tag_name().name() == "HardDisk")
+            .filter(|node| {
+                !node
+                    .ancestors()
+                    .any(|p| p.is_element() && p.tag_name().name() == "Snapshot")
+            })
         {
             let (Some(id), Some(location)) = (node.attribute("uuid"), node.attribute("location"))
             else {
@@ -1170,6 +1199,42 @@ mod tests {
         ));
         assert_eq!(info.shared_instances, vec!["Tiramisu64", "Tiramisu64_14"]);
         assert!(info.master_file.is_some());
+    }
+    #[test]
+    fn upgraded_master_with_sibling_storage_and_newer_clone_resolve_the_same_disk() {
+        let (_temp, install, _) = registered_clone();
+        let file = install.data_dir.join("Engine/Tiramisu64/Tiramisu64.bstk");
+        let xml = fs::read_to_string(&file)
+            .unwrap()
+            .replace(
+                "<Hardware><StorageControllers>",
+                "<Hardware version=\"2\"/><StorageControllers><StorageController>",
+            )
+            .replace(
+                "</StorageControllers></Hardware>",
+                "</StorageController></StorageControllers>",
+            )
+            .replace(
+                "<Image uuid=",
+                "<AttachedDevice type=\"HardDisk\"><Image uuid=",
+            )
+            .replace("111111111111\"/>", "111111111111\"/></AttachedDevice>")
+            .replace("222222222222\"/>", "222222222222\"/></AttachedDevice>");
+        fs::write(&file, &xml).unwrap();
+        let master = info(&install, "Tiramisu64").unwrap();
+        let other = info(&install, "Tiramisu64_14").unwrap();
+        assert_eq!(master.system_disk, other.system_disk);
+        assert_ne!(master.data_disk, other.data_disk);
+        assert_eq!(master.shared_instances, ["Tiramisu64", "Tiramisu64_14"]);
+        fs::write(
+            &file,
+            xml.replace(
+                "<Hardware version=\"2\"/>",
+                "<Hardware><StorageControllers/></Hardware>",
+            ),
+        )
+        .unwrap();
+        assert!(info(&install, "Tiramisu64").is_err());
     }
     #[test]
     fn root_clone_does_not_guess_an_unattached_root_disk() {
