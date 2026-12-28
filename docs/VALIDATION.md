@@ -1,6 +1,6 @@
 # Validation record
 
-## Root workflow comparison — 2026-12-27
+## 1.1.6 root workflow comparison — 2026-12-27
 
 Two fresh Android 13 instances on BlueStacks **5.22.297.1001** used the same settings and shared system disk. The comparison used [BluestacksRoot v23.3 at eefcc3e](https://github.com/Jordan231111/BluestacksRoot/tree/eefcc3e8c80672e9ac0a19a6c9544ecceb4d2ad2). The four embedded workflow scripts matched the source files after line-ending normalization. The three binary assets and four guest templates matched byte for byte. The local manager APK selected by the launcher also matched the embedded APK.
 

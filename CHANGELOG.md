@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.6 — 2026-12-27
 
 - Match BluestacksRoot v23.3's ten-file Android installation and boot timing. Recognize only the selected guest's new boot messages and recheck the Android identity after restart.
 - Reject missing disks, disks owned by another instance, changed attachments and invalid one-time machine backups. Clear temporary staging files on early failures.
